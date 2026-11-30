@@ -73,3 +73,11 @@ These rules are mandatory and override any default Git workflow or autonomous be
    - Do not trigger automated commits or pushes through IDE integrations, GitHub CLI, CI/CD workflows, or other utilities.
 
 **Default behavior:** Make code changes, run relevant tests, inspect the final diff, and report the results. Always wait for the user's explicit permission before committing. Never push anything.
+
+## bstack (BigStep workflow toolkit)
+
+bstack v0.4.0 is vendored into this repo: commands in `.claude/commands/bstack/`, reviewer agents in `.claude/agents/`, hooks and intent router in `.claude/hooks/` + `.claude/config/routes.tsv`, tools in `bin/`. Use `/bstack:*` commands (e.g. `/bstack:rice` → `/bstack:plan` → `/bstack:implement` → `/bstack:review`). bstack's own docs are in `docs/bstack/`.
+
+- **Feature protocol (R.I.C.E.):** new-feature work starts with `/bstack:rice`, using `.claude/skills/feature-protocol/SKILL.md` (tailored to this project). For edits to existing code, match local patterns.
+- **This file wins over bstack.** bstack is tuned for an Nx/TypeScript/Kysely/Go stack; ignore its Nx, DDD-lib, Kysely, MUI, Go and mobile rules here. Tests run with `uv run pytest`, not `nx`.
+- **Git rules above still apply inside every bstack command.** `/bstack:ship`, `/bstack:deploy`, `/bstack:hotfix` and `/bstack:auto` must stop before any `git commit` and ask, and must never `git push` or open a PR themselves; leave those to the user.
