@@ -6,7 +6,7 @@ A multi-agent research and insights platform: give it a topic and it plans, sear
 
 | Folder    | Purpose                                                               |
 |-----------|-----------------------------------------------------------------------|
-| `core/`   | Shared building blocks: config loader, data models, LLM factory       |
+| `core/`   | Shared building blocks: config loader, data models, LLM factory, LangSmith run tagging |
 | `agents/` | LangGraph agents (research/report agent, analysis agent)              |
 | `tools/`  | Agent tools: web search, page fetching, content extraction            |
 | `kb/`     | Knowledge base: chunking, embeddings, vector store, RAG chatbot       |
@@ -45,6 +45,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
+| `APP_VERSION`       | `v1`                      | Version tag added to every traced run        |
 
 ## Using the LLM
 

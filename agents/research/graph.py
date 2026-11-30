@@ -3,7 +3,9 @@
     from agents.research.graph import build_research_graph
     from agents.research.state import new_research_state
 
-    graph = build_research_graph()
+    result = run_research("EVs in India")        # traced run, tagged via core.tracing
+
+    graph = build_research_graph()               # or build and invoke it yourself
     result = graph.invoke(new_research_state("EVs in India"))
 
 The planner is real (T007); the other nodes are still stubs from
@@ -11,6 +13,7 @@ agents/research/stubs.py until their tickets land. Pass `nodes=` to override any
 node, e.g. `{"planner": stubs.planner}` to run without an LLM.
 """
 
+import uuid
 from collections.abc import Callable, Mapping
 from itertools import pairwise
 from typing import Any
@@ -20,7 +23,8 @@ from langgraph.types import RetryPolicy
 
 from agents.research import stubs
 from agents.research.planner import PlannerError, planner
-from agents.research.state import ResearchState
+from agents.research.state import ResearchState, new_research_state
+from core.tracing import run_config
 
 # Nodes take the state and may also take LangGraph's RunnableConfig (e.g. to inject an LLM).
 NodeFn = Callable[..., dict[str, Any]]
@@ -82,3 +86,17 @@ def build_research_graph(
         builder.add_edge(current, nxt)
     builder.add_edge(NODE_ORDER[-1], END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def run_research(topic: str, *, thread_id: str | None = None, graph: Any = None) -> ResearchState:
+    """Run the research graph for `topic`, tagged for LangSmith (module, version, topic, thread_id).
+
+    Args:
+        topic: The research topic.
+        thread_id: Thread to tag (and resume, with a checkpointer). Defaults to a new UUID.
+        graph: A compiled graph to run instead of `build_research_graph()`.
+    """
+    state = new_research_state(topic)
+    graph = graph or build_research_graph()
+    config = run_config("research", topic=state["topic"], thread_id=thread_id or str(uuid.uuid4()))
+    return graph.invoke(state, config=config)
