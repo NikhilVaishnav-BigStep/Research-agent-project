@@ -1,23 +1,20 @@
 ## Ticket
 
-<!-- e.g. T001: Repo, folder structure & dependencies -->
+<!-- Ticket ID(s) and title, e.g. T001: Repo, folder structure & dependencies -->
 
-## What changed
+## What changes
 
-<!-- Short summary of the change and why. -->
+<!-- What this PR adds, changes or removes. -->
 
-## How to test
+## Why changed
 
-<!-- Commands to run / steps to verify. -->
+<!-- The reason for the change: the problem it solves or the requirement it meets. -->
 
-```bash
-uv run pytest
+## Conclusion
+
+<!-- Final verdict: is this ready to merge? Include the test output. -->
+
 ```
-
-## Checklist
-
-- [ ] Tests added or updated, and `uv run pytest` passes
-- [ ] No secrets, API keys or `.env` files committed
-- [ ] New env vars added to `.env.example` and documented in the README
-- [ ] New dependencies added with `uv add` (updates `pyproject.toml` + `uv.lock`) and mirrored in `requirements.txt`
-- [ ] I can explain every line of this change
+$ uv run pytest
+<paste test output here>
+```
