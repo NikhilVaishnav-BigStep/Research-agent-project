@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     langsmith_tracing: bool = False
     langsmith_api_key: SecretStr | None = None
     langsmith_project: str = "research-pilot"
+    # System version tagged on every run, so runs can be compared in LangSmith (e.g. v1 vs v2).
+    app_version: str = Field(default="v1", min_length=1)
 
     @field_validator("search_providers", mode="before")
     @classmethod
@@ -104,4 +106,9 @@ def get_settings() -> Settings:
     LangSmith pick up their own variables. Call `get_settings.cache_clear()` to reload.
     """
     load_dotenv(ENV_FILE, override=False)
+    # LangSmith caches env lookups; clear it so tracing vars from .env take effect even if
+    # something was traced (and cached "tracing off") before this ran.
+    from langsmith.utils import get_env_var
+
+    get_env_var.cache_clear()
     return Settings()

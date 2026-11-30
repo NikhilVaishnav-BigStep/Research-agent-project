@@ -20,6 +20,7 @@ from typing import Any
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Overwrite
 from pydantic import BaseModel, Field, ValidationError
 
@@ -130,15 +131,21 @@ def build_outline(topic: str, plan: PlannerOutput) -> Outline:
     return Outline(topic=topic, sections=sections)
 
 
-def generate_outline(topic: str, llm: BaseChatModel | None = None) -> Outline:
-    """Ask the LLM for an outline of `topic` and return it validated."""
+def generate_outline(
+    topic: str, llm: BaseChatModel | None = None, *, config: RunnableConfig | None = None
+) -> Outline:
+    """Ask the LLM for an outline of `topic` and return it validated.
+
+    `config` is for top-level calls only (e.g. `run_config(...)` from core.tracing); inside
+    the graph, leave it out so the call inherits the graph run's tags.
+    """
     from core.llm import get_llm  # here so importing this module needs no API key
 
     llm = llm or get_llm()
     structured = llm.with_structured_output(PlannerOutput)
     messages = [SystemMessage(load_system_prompt()), HumanMessage(f"Topic: {topic}")]
     try:
-        result = structured.invoke(messages)
+        result = structured.invoke(messages, config=config)
         if result is None:  # tool-calling parsers return None when the model answers in prose
             raise PlannerError("LLM returned no structured outline")
         plan = result if isinstance(result, PlannerOutput) else PlannerOutput.model_validate(result)
@@ -162,5 +169,10 @@ planner = make_planner_node()
 
 
 if __name__ == "__main__":
+    import uuid
+
+    from core.tracing import run_config
+
     for arg in sys.argv[1:] or ["State of electric two-wheelers in India"]:
-        print(generate_outline(arg).model_dump_json(indent=2))
+        cfg = run_config("research", topic=arg, thread_id=str(uuid.uuid4()))
+        print(generate_outline(arg, config=cfg).model_dump_json(indent=2))
