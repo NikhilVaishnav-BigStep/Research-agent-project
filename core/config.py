@@ -22,6 +22,8 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 
+DEFAULT_CHECKPOINT_DB = Path("data/checkpoints.sqlite")
+
 LLMProvider = Literal["groq", "gemini"]
 SearchProviderName = Literal["tavily", "ddgs"]
 
@@ -60,7 +62,7 @@ class Settings(BaseSettings):
 
     # --- LangGraph checkpoints (pause/resume runs by thread_id) ---
     # Relative paths are resolved against the project root.
-    checkpoint_db: Path = Path("data/checkpoints.sqlite")
+    checkpoint_db: Path = DEFAULT_CHECKPOINT_DB
 
     # --- LangSmith tracing (the LangSmith SDK also reads these straight from the environment) ---
     langsmith_tracing: bool = False
@@ -89,8 +91,14 @@ class Settings(BaseSettings):
         return value
 
     def checkpoint_db_path(self) -> Path:
-        """Absolute path of the checkpoint database (relative paths are under the project root)."""
+        """Absolute path of the checkpoint database (relative paths are under the project root).
+
+        An empty `CHECKPOINT_DB=` counts as unset, like the API keys: pydantic reads it
+        as `Path(".")`, which would point at the project root directory itself.
+        """
         path = self.checkpoint_db.expanduser()
+        if str(path).strip() in ("", "."):
+            path = DEFAULT_CHECKPOINT_DB
         return path if path.is_absolute() else PROJECT_ROOT / path
 
     def model_for(self, provider: LLMProvider) -> str:

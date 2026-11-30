@@ -12,10 +12,11 @@ The planner is real (T007); the other nodes are still stubs from
 agents/research/stubs.py until their tickets land. Pass `nodes=` to override any
 node, e.g. `{"planner": stubs.planner}` to run without an LLM.
 
-With a checkpointer, the run pauses after the planner for outline approval (T017,
-see agents/research/approval.py) and resumes on the same thread_id:
+With `outline_approval=True` (opt-in; it needs a checkpointer), the run pauses after
+the planner for outline approval (T017, see agents/research/approval.py) and
+resumes on the same thread_id:
 
-    graph = build_research_graph(checkpointer=get_checkpointer())
+    graph = build_research_graph(checkpointer=get_checkpointer(), outline_approval=True)
     start_research(graph, "EVs in India", thread_id="run-1")      # pauses
     submit_outline_decision(graph, "run-1")                        # approve and continue
 """
@@ -70,23 +71,21 @@ def build_research_graph(
     *,
     retry_policies: Mapping[str, RetryPolicy] | None = None,
     checkpointer: Any = None,
-    outline_approval: bool | None = None,
+    outline_approval: bool = False,
 ):
     """Compile the research graph.
 
     Args:
         nodes: Overrides for any of NODE_ORDER; the rest use DEFAULT_NODES.
         retry_policies: Per-node LangGraph retry policies, merged over DEFAULT_RETRY_POLICIES.
-        checkpointer: LangGraph checkpointer; required for outline approval.
+        checkpointer: LangGraph checkpointer (persistence; required for outline approval).
         outline_approval: Pause after the planner for the user to approve or edit
-            the outline. Defaults to on when a checkpointer is given.
+            the outline. Off by default: a checkpointer alone only adds persistence.
 
     Raises:
         ValueError: `nodes` or `retry_policies` names a node not in NODE_ORDER, or
             `outline_approval=True` without a checkpointer.
     """
-    if outline_approval is None:
-        outline_approval = checkpointer is not None
     if outline_approval and checkpointer is None:
         raise ValueError("outline_approval needs a checkpointer to pause and resume the run")
     overrides = dict(nodes or {})
@@ -118,8 +117,18 @@ def run_research(topic: str, *, thread_id: str | None = None, graph: Any = None)
         topic: The research topic.
         thread_id: Thread to tag (and resume, with a checkpointer). Defaults to a new UUID.
         graph: A compiled graph to run instead of `build_research_graph()`.
+
+    Raises:
+        RuntimeError: The graph paused (built with `outline_approval=True`). Drive
+            such runs with `start_research` / `submit_outline_decision` instead.
     """
     state = new_research_state(topic)
     graph = graph or build_research_graph()
     config = run_config("research", topic=state["topic"], thread_id=thread_id or str(uuid.uuid4()))
-    return graph.invoke(state, config=config)
+    result = graph.invoke(state, config=config)
+    if "__interrupt__" in result:
+        # A paused run is not a finished report; don't let it pass as one.
+        raise RuntimeError(
+            "run paused for outline approval; use start_research/submit_outline_decision"
+        )
+    return result

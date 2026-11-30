@@ -12,7 +12,7 @@ from agents.research.approval import (
     thread_config,
 )
 from agents.research.checkpoint import get_checkpointer
-from agents.research.graph import APPROVAL_NODE, build_research_graph
+from agents.research.graph import APPROVAL_NODE, build_research_graph, run_research
 from agents.research.state import Outline, OutlineSection, checkpoint_serde, new_research_state
 from core.config import PROJECT_ROOT, Settings, get_settings
 from core.models import Section, SectionStatus
@@ -53,7 +53,7 @@ def make_graph(checkpointer=None, spy=None):
     if spy is not None:
         nodes["search"] = spy
     checkpointer = checkpointer or InMemorySaver(serde=checkpoint_serde())
-    return build_research_graph(nodes, checkpointer=checkpointer)
+    return build_research_graph(nodes, checkpointer=checkpointer, outline_approval=True)
 
 
 # ---------------------------------------------------------------- pause
@@ -207,12 +207,25 @@ def test_approval_requires_a_checkpointer():
         build_research_graph({"planner": three_section_planner}, outline_approval=True)
 
 
-def test_approval_can_be_turned_off_with_a_checkpointer():
-    graph = build_research_graph(
-        {"planner": three_section_planner}, checkpointer=InMemorySaver(), outline_approval=False
-    )
+def test_checkpointer_alone_does_not_pause():
+    """Approval is opt-in: a checkpointer only adds persistence (review #1)."""
+    graph = build_research_graph({"planner": three_section_planner}, checkpointer=InMemorySaver())
     result = graph.invoke(new_research_state("EVs"), thread_config("t1"))
     assert "__interrupt__" not in result
+    assert all(s.status == SectionStatus.VERIFIED for s in result["sections"].values())
+    assert graph.get_state(thread_config("t1")).next == ()
+
+
+def test_run_research_completes_with_a_checkpointer():
+    graph = build_research_graph({"planner": three_section_planner}, checkpointer=InMemorySaver())
+    result = run_research("EVs", thread_id="t1", graph=graph)
+    assert list(result["sections"]) == PLANNED_IDS
+
+
+def test_run_research_fails_loudly_if_the_run_pauses():
+    """A paused run must not look like a finished report (review #1)."""
+    with pytest.raises(RuntimeError, match="paused for outline approval"):
+        run_research("EVs", thread_id="t1", graph=make_graph())
 
 
 # ---------------------------------------------------------------- SQLite checkpointer
@@ -254,6 +267,19 @@ def test_get_checkpointer_uses_configured_path(tmp_path, monkeypatch):
         assert db.exists()
     finally:
         saver.conn.close()
+
+
+@pytest.mark.parametrize("value", ["", ".", "  "])
+def test_empty_checkpoint_db_falls_back_to_default(value):
+    """`CHECKPOINT_DB=` in .env counts as unset, like the API keys (review #2)."""
+    expected = PROJECT_ROOT / "data" / "checkpoints.sqlite"
+    assert Settings(checkpoint_db=value).checkpoint_db_path() == expected
+
+
+def test_empty_checkpoint_db_env_var_resolves_to_default(monkeypatch):
+    monkeypatch.setenv("CHECKPOINT_DB", "")
+    settings = get_settings()
+    assert settings.checkpoint_db_path() == PROJECT_ROOT / "data" / "checkpoints.sqlite"
 
 
 def test_relative_checkpoint_path_is_under_project_root():
