@@ -10,14 +10,34 @@ Design:
   core/models.py). A node returns only the entries it changed and the `merge_by_id`
   reducer merges them in, so one section can be updated without touching the
   others (the basis for HITL section-level edits). A `None` value removes an ID.
-  To replace the whole dict (e.g. re-planning), return `langgraph.types.Overwrite(...)`.
 * `outline` is the plan the user approves; its section IDs match the keys of `sections`.
 * `feedback` and `errors` are append-only logs: nodes return only new entries.
-* `version` is bumped by a node whenever report content changes.
+* `version` counts report content changes (section text, claims, sources). It uses
+  the `add_version` reducer: a node returns the *increment* (normally `1`), never
+  the new total, so two edits in the same step both count and none is lost to a
+  read-modify-write. Status-only changes (e.g. verify marking a section
+  verified) do not bump it.
+
+Checkpointing: build checkpointers with `serde=checkpoint_serde()`, e.g.
+`InMemorySaver(serde=checkpoint_serde())`. It allowlists the models the state
+holds; LangGraph warns about (and will soon block) loading unlisted types.
+
+When `sections` is replaced vs merged:
+
+* **Planning replaces.** The planner produces a whole new outline, so it returns
+  `sections=Overwrite(outline.to_sections())`. Otherwise sections from an older
+  plan would survive a replan. It runs at the start of a run (and when the user
+  edits the outline before approving it), before any section has content, so
+  nothing is wiped. Replanning a report that already has written sections is a
+  deliberate reset and discards them.
+* **Everything else merges.** Search, read, write, verify and HITL section edits
+  return only the sections they changed (plain dict), so the other sections
+  stay untouched. They must never return `Overwrite`.
 """
 
 from typing import Annotated, TypeVar
 
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # typing_extensions (not typing) so pydantic can build the graph's JSON schema on Python 3.11.
@@ -96,6 +116,11 @@ def merge_by_id(left: dict[str, T] | None, right: dict[str, T | None] | None) ->
     return merged
 
 
+def add_version(left: int | None, right: int | None) -> int:
+    """Reducer for `version`: adds the increment a node returns (`None` counts as 0)."""
+    return (left or 0) + (right or 0)
+
+
 def append_items(left: list[T] | None, right: list[T] | None) -> list[T]:
     """Reducer for append-only logs; `None` on either side counts as empty."""
     return [*(left or []), *(right or [])]
@@ -109,13 +134,32 @@ class ResearchState(TypedDict):
     sections: Annotated[dict[str, Section], merge_by_id]
     sources: Annotated[dict[str, Source], merge_by_id]
     feedback: Annotated[list[Feedback], append_items]
-    version: int
+    version: Annotated[int, add_version]
     errors: Annotated[list[ErrorRecord], append_items]
+
+
+# Every model type stored in ResearchState (nested models are dumped as dicts,
+# but enums inside them are kept as enums, so they are listed too).
+CHECKPOINT_TYPES: tuple[tuple[str, str], ...] = (
+    ("core.models", "Claim"),
+    ("core.models", "Section"),
+    ("core.models", "SectionStatus"),
+    ("core.models", "Source"),
+    (__name__, "ErrorRecord"),
+    (__name__, "Feedback"),
+    (__name__, "Outline"),
+    (__name__, "OutlineSection"),
+)
+
+
+def checkpoint_serde() -> JsonPlusSerializer:
+    """Serializer for checkpointers that allows exactly the models in ResearchState."""
+    return JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES)
 
 
 def new_research_state(topic: str) -> ResearchState:
     """A fresh state with every field set. Always start a run from this:
-    `outline` and `version` have no reducer default."""
+    `outline` has no reducer default."""
     topic = topic.strip()
     if not topic:
         raise ValueError("topic must not be empty")

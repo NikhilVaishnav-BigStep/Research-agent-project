@@ -11,6 +11,7 @@ real implementations (`{"planner": my_planner}`); later tickets change the defau
 """
 
 from collections.abc import Callable, Mapping
+from itertools import pairwise
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -19,7 +20,8 @@ from langgraph.types import RetryPolicy
 from agents.research import stubs
 from agents.research.state import ResearchState
 
-NodeFn = Callable[[ResearchState], dict[str, Any]]
+# Nodes take the state and may also take LangGraph's RunnableConfig (e.g. to inject an LLM).
+NodeFn = Callable[..., dict[str, Any]]
 
 # Execution order of the main path.
 NODE_ORDER: tuple[str, ...] = ("planner", "search", "reader", "writer", "verify")
@@ -31,6 +33,13 @@ DEFAULT_NODES: dict[str, NodeFn] = {
     "writer": stubs.writer,
     "verify": stubs.verify,
 }
+
+
+def _check_node_names(arg: str, mapping: Mapping[str, Any]) -> None:
+    """Reject typos: an unknown key would otherwise be silently ignored."""
+    unknown = sorted(set(mapping) - set(NODE_ORDER))
+    if unknown:
+        raise ValueError(f"{arg}: unknown node(s) {unknown}; expected some of {list(NODE_ORDER)}")
 
 
 def build_research_graph(
@@ -45,19 +54,21 @@ def build_research_graph(
         nodes: Overrides for any of NODE_ORDER; the rest use DEFAULT_NODES.
         retry_policies: Optional per-node LangGraph retry policies.
         checkpointer: LangGraph checkpointer (needed later for interrupts / HITL).
+
+    Raises:
+        ValueError: `nodes` or `retry_policies` names a node not in NODE_ORDER.
     """
     overrides = dict(nodes or {})
-    unknown = set(overrides) - set(NODE_ORDER)
-    if unknown:
-        raise ValueError(f"unknown node(s) {sorted(unknown)}; expected some of {list(NODE_ORDER)}")
+    retry_policies = dict(retry_policies or {})
+    _check_node_names("nodes", overrides)
+    _check_node_names("retry_policies", retry_policies)
     resolved = {**DEFAULT_NODES, **overrides}
-    retry_policies = retry_policies or {}
 
     builder = StateGraph(ResearchState)
     for name in NODE_ORDER:
         builder.add_node(name, resolved[name], retry_policy=retry_policies.get(name))
     builder.add_edge(START, NODE_ORDER[0])
-    for current, nxt in zip(NODE_ORDER, NODE_ORDER[1:]):
+    for current, nxt in pairwise(NODE_ORDER):
         builder.add_edge(current, nxt)
     builder.add_edge(NODE_ORDER[-1], END)
     return builder.compile(checkpointer=checkpointer)

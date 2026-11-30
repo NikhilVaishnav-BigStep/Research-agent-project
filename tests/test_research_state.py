@@ -6,6 +6,7 @@ from agents.research.state import (
     Feedback,
     Outline,
     OutlineSection,
+    add_version,
     append_items,
     merge_by_id,
     new_research_state,
@@ -36,6 +37,12 @@ def test_merge_by_id_replaces_adds_and_deletes_without_mutating():
     assert merge_by_id(left, {"a": None}) == {"b": 2}
     assert merge_by_id(None, None) == {}
     assert left == {"a": 1, "b": 2}
+
+
+def test_add_version_adds_increments():
+    assert add_version(3, 1) == 4
+    assert add_version(None, 1) == 1
+    assert add_version(2, None) == 2
 
 
 def test_append_items_tolerates_none():

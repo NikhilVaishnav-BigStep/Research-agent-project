@@ -18,7 +18,15 @@ from datetime import datetime, timezone
 from enum import Enum
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 
 def _utcnow() -> datetime:
@@ -64,6 +72,12 @@ class Source(_Model):
     snippet: str = Field(default="", description="Search-result snippet.")
     content: str = Field(default="", description="Extracted page text used for writing and verification.")
     retrieved_at: datetime = Field(default_factory=_utcnow)
+
+    @field_serializer("url")
+    def _url_as_str(self, url: HttpUrl) -> str:
+        # model_dump() would otherwise keep a pydantic Url object, which LangGraph's
+        # checkpoint serializer (msgpack) cannot encode.
+        return str(url)
 
     @model_validator(mode="after")
     def _derive_id(self) -> "Source":
