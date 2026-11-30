@@ -1,5 +1,7 @@
 # Mirrors [project.dependencies] in pyproject.toml (uv.lock holds exact pins).
 langchain>=1.5.2
+langchain-google-genai>=4.5.3
+langchain-groq>=1.2.1
 langgraph>=1.2.24
 langsmith>=0.16.3
 pydantic>=2.14.4

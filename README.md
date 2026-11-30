@@ -43,6 +43,17 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
 
+## Using the LLM
+
+Always get chat models from the factory so the provider can be swapped through config:
+
+```python
+from core.llm import get_llm
+
+llm = get_llm()                      # provider/model from .env
+llm = get_llm("gemini")              # or pick a provider explicitly
+```
+
 ## Contributing
 
 - `main` is protected: work on a branch and open a pull request.
