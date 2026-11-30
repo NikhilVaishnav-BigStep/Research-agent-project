@@ -1,0 +1,75 @@
+
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+ResearchPilot: a multi-agent research platform (LangChain + LangGraph + LangSmith). A user gives a topic; agents plan → search → read → write → cite → verify a report, with human-in-the-loop outline approval and section-level edits, then sentiment/recommendations analysis, a RAG chatbot over the report, and an evaluation harness. `docs/Project_Brief.md` is the full spec and its ground rules are hard requirements: **no citation, no claim**; **never fabricate sources**; **LLM and search providers must be swappable via config**.
+
+Work is split into tickets `T001`–`T047` (tracked in a team spreadsheet outside the repo, each with a "Done when" acceptance criterion and dependencies). Most of `agents/`, `kb/`, `api/`, `ui/`, `eval/` are still empty package stubs to be filled by later tickets.
+
+## Commands
+
+Uses [uv](https://docs.astral.sh/uv/) with Python 3.11+ (uv picks the interpreter, so it can differ per machine).
+
+```bash
+uv sync                                        # install from uv.lock
+uv run pytest                                  # all tests (no API keys or network needed)
+uv run pytest tests/test_search.py             # one file
+uv run pytest tests/test_search.py::test_falls_back_on_empty_results   # one test
+uv run pytest -k tavily                        # by keyword
+uv add <pkg>   /   uv add --dev <pkg>          # then mirror the dependency in requirements.txt
+```
+
+No linter/formatter is configured in `pyproject.toml`. `pythonpath = ["."]` is set for pytest, so imports are top-level (`from core.config import ...`).
+
+## Architecture
+
+`core/` holds the shared foundations every module builds on; read these before adding features.
+
+- **`core/config.py`**: `get_settings()` is the only config entry point. It loads `.env` into `os.environ` (without overriding real env vars, so libraries like LangSmith see their variables) and returns a cached pydantic-settings `Settings`. Keys are `SecretStr`; get them via `settings.api_key_for(provider)`, which raises `ConfigError` with a clear message when missing. Every new setting must also be added to `.env.example` and the README env-var table.
+- **`core/models.py`**: Pydantic `Source`, `Claim`, `Section`, `Report`. Citation integrity is enforced structurally: a `Claim` must cite ≥1 source ID, and a `Report` rejects claims citing source IDs it doesn't hold. Source IDs are deterministic (`src_<sha1 of normalized URL>`), section IDs are slugs of titles. Sections carry their own claims so one section can be replaced (`Report.replace_section`) without touching the others; this is the basis for the HITL "update only the affected section" requirement.
+- **`core/llm.py`**: `get_llm(provider=None, *, model, temperature, settings)` returns a LangChain `BaseChatModel` (Groq or Gemini). Never instantiate `ChatGroq`/`ChatGoogleGenerativeAI` directly.
+- **`tools/search.py`**: `search(query, k)` returns `SearchResult`s (title/url/snippet/provider; `.to_source()` → `Source`). A `FallbackSearch` chain tries providers in `SEARCH_PROVIDERS` order (default `tavily,ddgs`), moving on when one fails or returns nothing; `SearchError` only if all fail. Only `SearchProviderError` (adapters wrap their library's errors in it) and `OSError` trigger fallback, so other exceptions (bugs) propagate. Each provider call gets a `SEARCH_TIMEOUT` deadline (run in a worker thread). Tavily is skipped when `TAVILY_API_KEY` is empty. This matters because `TavilyClient(api_key=None)` silently switches to keyless mode. ddgs raises `DDGSException("No results found.")` instead of returning `[]` (the adapter maps it back to `[]`), and its default `auto` backend favours Grokipedia, so an explicit `DDGS_BACKEND` is passed.
+
+**Provider pattern** (used by both `core/llm.py` and `tools/search.py`): provider SDKs are imported lazily inside builder functions, which are registered in a `_BUILDERS` dict keyed by the name from a `Literal` type in `core/config.py`. Factories accept an optional `settings=` argument so tests can inject `Settings(...)` instead of touching the environment. Follow this pattern for new swappable providers (embeddings, vector stores, etc.).
+
+## Testing conventions
+
+- `tests/conftest.py` has an autouse fixture that strips every `Settings` field from the environment, points `ENV_FILE` at a temp file, and clears the `get_settings` and `tools.search._default_search` caches. Any new `lru_cache`d factory that depends on settings must be cleared there too.
+- Tests never hit the network: SDK clients are monkeypatched on their modules (e.g. `monkeypatch.setattr(tavily, "TavilyClient", Fake)`), which works because the imports inside the builders are lazy.
+
+## Git workflow
+
+- `main` is protected: work on a branch (e.g. `feat/T005-search-providers`) and open a PR that fills in `.github/pull_request_template.md` (Ticket / What changes / Why changed / Conclusion with pasted `uv run pytest` output).
+- Commit messages use the ticket ID: `feat(T004): add swappable LLM factory get_llm()` for Groq and Gemini.
+
+### Strict Git Permissions and Attribution Rules
+
+These rules are mandatory and override any default Git workflow or autonomous behavior.
+
+1. **Never commit without explicit permission.**
+   - Do not run `git commit`, `git commit --amend`, or any other command that creates or modifies a commit unless the user explicitly authorizes that specific commit.
+   - Complete the requested code changes, run tests, and leave all changes in the working tree for the user to review.
+   - Never assume that completing a task, passing tests, or preparing a PR grants permission to commit.
+
+2. **Never push anything to a remote repository.**
+   - Do not run `git push` under any circumstances.
+   - Do not push branches, tags, commits, or any other Git references.
+   - Leave all pushing and remote publishing operations entirely to the user.
+
+3. **No Claude co-author attribution.**
+   - Never add `Co-authored-by: Claude`, `Co-authored-by: Claude Code`, or any similar Claude attribution to commit messages.
+   - If a commit is explicitly authorized by the user, use only the requested commit message without adding automated Claude co-author trailers or metadata.
+
+4. **Claude must not be listed as a project contributor.**
+   - Do not add Claude or Claude Code to contributors, authors, maintainers, acknowledgements, credits, README contributor lists, package metadata, GitHub contributor documentation, or any other project attribution.
+   - Do not modify Git author or committer identity to identify Claude.
+   - Keep project contributions and authorship attributed to the actual human contributors.
+
+5. **No indirect Git operations.**
+   - Do not use scripts, hooks, tools, or other commands to bypass these restrictions.
+   - Do not trigger automated commits or pushes through IDE integrations, GitHub CLI, CI/CD workflows, or other utilities.
+
+**Default behavior:** Make code changes, run relevant tests, inspect the final diff, and report the results. Always wait for the user's explicit permission before committing. Never push anything.

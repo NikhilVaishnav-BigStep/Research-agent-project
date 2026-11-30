@@ -3,6 +3,7 @@ import os
 import pytest
 
 from core import config
+from tools import search
 
 
 @pytest.fixture(autouse=True)
@@ -13,7 +14,9 @@ def isolated_env(monkeypatch, tmp_path):
         monkeypatch.delenv(name.upper(), raising=False)
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / ".env")
     config.get_settings.cache_clear()
+    search._default_search.cache_clear()
     yield
     config.get_settings.cache_clear()
+    search._default_search.cache_clear()
     os.environ.clear()
     os.environ.update(saved_env)  # undo anything load_dotenv() exported
