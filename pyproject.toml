@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "ResearchPilot: a multi-agent research & insights platform"
 requires-python = ">=3.11"
 dependencies = [
+    "ddgs>=9.16.1",
     "langchain>=1.5.2",
     "langchain-google-genai>=4.5.3",
     "langchain-groq>=1.2.1",
@@ -12,6 +13,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
     "python-dotenv>=1.2.4",
+    "tavily-python>=0.8.5",
 ]
 
 [dependency-groups]

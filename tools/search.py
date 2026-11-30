@@ -1,0 +1,238 @@
+"""Web search behind one interface, with automatic fallback between providers.
+
+Every caller uses `search(query, k)` and gets back `SearchResult`s (title, url, snippet),
+whichever provider actually answered:
+
+    from tools.search import search
+
+    results = search("electric two-wheelers India policy", k=5)
+    results[0].title, results[0].url, results[0].snippet, results[0].provider
+    sources = [r.to_source() for r in results]      # -> core.models.Source
+
+Providers are tried in the order of `SEARCH_PROVIDERS` (default `tavily,ddgs`). If one
+raises (rate limit, quota exhausted, bad key, network error, timeout) or returns no
+results, the next one is tried. `SearchError` is raised only when every provider fails.
+Tavily is skipped with a warning when `TAVILY_API_KEY` is not set, so DuckDuckGo alone
+works with no keys at all.
+
+To add a provider: add its name to `SearchProviderName` (and any settings) in
+core/config.py, write a class with `name` and `search(query, k)`, and register a
+builder in `_BUILDERS`.
+"""
+
+import logging
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import lru_cache
+from typing import Any, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
+
+from core.config import ConfigError, SearchProviderName, Settings, get_settings
+from core.models import Source, normalize_url
+
+logger = logging.getLogger(__name__)
+
+TAVILY_MAX_RESULTS = 20  # Tavily API upper limit for max_results
+
+
+class SearchError(RuntimeError):
+    """Raised when every configured search provider failed."""
+
+
+class SearchResult(BaseModel):
+    """One web search hit, in the same shape regardless of provider."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    title: str = Field(min_length=1)
+    url: HttpUrl
+    snippet: str = ""
+    provider: str = Field(default="", description="Which search provider returned this result.")
+
+    def to_source(self) -> Source:
+        """Convert to the shared `Source` model (its ID is derived from the URL)."""
+        return Source(url=self.url, title=self.title, snippet=self.snippet)
+
+
+class SearchProvider(Protocol):
+    """Anything with a `name` and `search(query, k)` can be used as a provider."""
+
+    name: str
+
+    def search(self, query: str, k: int = 5) -> list[SearchResult]: ...
+
+
+def _check_args(query: str, k: int) -> None:
+    if not query or not query.strip():
+        raise ValueError("search query must not be empty")
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k}")
+
+
+def _to_results(raw: Iterable[Mapping[str, Any]], provider: str, k: int) -> list[SearchResult]:
+    """Build up to `k` SearchResults, skipping malformed hits and duplicate URLs."""
+    results: list[SearchResult] = []
+    seen: set[str] = set()
+    for item in raw:
+        try:
+            result = SearchResult(
+                title=item.get("title") or "",
+                url=item.get("url") or "",
+                snippet=item.get("snippet") or "",
+                provider=provider,
+            )
+        except ValidationError:
+            logger.debug("%s: skipping malformed result %r", provider, item)
+            continue
+        key = normalize_url(str(result.url))
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(result)
+        if len(results) == k:
+            break
+    return results
+
+
+class TavilySearch:
+    """Tavily search API (needs `TAVILY_API_KEY`)."""
+
+    name = "tavily"
+
+    def __init__(self, api_key: str, timeout: float = 10.0) -> None:
+        from tavily import TavilyClient  # imported lazily so unused providers cost nothing
+
+        if not api_key:
+            # TavilyClient(api_key=None) silently falls back to keyless mode; never allow that.
+            raise ConfigError("TAVILY_API_KEY is not set. Add it to your .env file (see .env.example).")
+        self._client = TavilyClient(api_key=api_key)
+        self._timeout = timeout
+
+    def search(self, query: str, k: int = 5) -> list[SearchResult]:
+        _check_args(query, k)
+        response = self._client.search(query, max_results=min(k, TAVILY_MAX_RESULTS), timeout=self._timeout)
+        raw = (
+            {"title": r.get("title"), "url": r.get("url"), "snippet": r.get("content")}
+            for r in response.get("results", [])
+        )
+        return _to_results(raw, self.name, k)
+
+
+class DuckDuckGoSearch:
+    """DuckDuckGo (and other engines) via the `ddgs` package. No API key needed."""
+
+    name = "ddgs"
+
+    def __init__(self, timeout: float = 10.0, region: str = "us-en") -> None:
+        self._timeout = timeout
+        self._region = region
+
+    def search(self, query: str, k: int = 5) -> list[SearchResult]:
+        from ddgs import DDGS
+
+        _check_args(query, k)
+        hits = DDGS(timeout=self._timeout).text(query, region=self._region, max_results=k)
+        raw = ({"title": h.get("title"), "url": h.get("href"), "snippet": h.get("body")} for h in hits or [])
+        return _to_results(raw, self.name, k)
+
+
+class FallbackSearch:
+    """Try each provider in order until one returns results."""
+
+    def __init__(self, providers: Sequence[SearchProvider]) -> None:
+        if not providers:
+            raise ValueError("FallbackSearch needs at least one provider")
+        self.providers = list(providers)
+        self.name = "+".join(p.name for p in self.providers)
+
+    def search(self, query: str, k: int = 5) -> list[SearchResult]:
+        """Return results from the first provider that succeeds with a non-empty list.
+
+        Returns [] if at least one provider answered but none found anything.
+        Raises SearchError if every provider raised.
+        """
+        _check_args(query, k)
+        errors: list[str] = []
+        for provider in self.providers:
+            try:
+                results = provider.search(query, k)
+            except Exception as exc:  # any provider failure (rate limit, quota, network...) -> next provider
+                errors.append(f"{provider.name}: {type(exc).__name__}: {exc}")
+                logger.warning(
+                    "Search provider %r failed for query %r (%s: %s); trying next provider",
+                    provider.name, query, type(exc).__name__, exc,
+                )
+                continue
+            if results:
+                logger.debug("Search provider %r returned %d results for %r", provider.name, len(results), query)
+                return results
+            logger.info("Search provider %r returned no results for %r; trying next provider", provider.name, query)
+
+        if len(errors) == len(self.providers):
+            raise SearchError(f"All search providers failed for query {query!r}: " + "; ".join(errors))
+        return []
+
+
+def _build_tavily(settings: Settings) -> SearchProvider:
+    return TavilySearch(api_key=settings.api_key_for("tavily"), timeout=settings.search_timeout)
+
+
+def _build_ddgs(settings: Settings) -> SearchProvider:
+    return DuckDuckGoSearch(timeout=settings.search_timeout)
+
+
+_BUILDERS: dict[str, Callable[[Settings], SearchProvider]] = {
+    "tavily": _build_tavily,
+    "ddgs": _build_ddgs,
+}
+
+
+def get_search_provider(settings: Settings | None = None) -> FallbackSearch:
+    """Build the provider chain from `SEARCH_PROVIDERS`, skipping providers whose key is missing.
+
+    Raises:
+        ConfigError: No configured provider could be built.
+    """
+    settings = settings or get_settings()
+    providers: list[SearchProvider] = []
+    skipped: list[str] = []
+    for name in dict.fromkeys(settings.search_providers):  # de-duplicate, keep order
+        try:
+            providers.append(_BUILDERS[name](settings))
+        except ConfigError as exc:
+            skipped.append(f"{name}: {exc}")
+            logger.warning("Skipping search provider %r: %s", name, exc)
+    if not providers:
+        raise ConfigError("No usable search provider configured. " + "; ".join(skipped))
+    return FallbackSearch(providers)
+
+
+@lru_cache
+def _default_search() -> FallbackSearch:
+    """Provider chain built from `get_settings()`, cached. Call `_default_search.cache_clear()` to rebuild."""
+    return get_search_provider()
+
+
+def search(query: str, k: int = 5, *, settings: Settings | None = None) -> list[SearchResult]:
+    """Search the web for `query` and return up to `k` results, falling back across providers.
+
+    Raises:
+        ValueError: Empty query or k < 1.
+        ConfigError: No usable provider is configured.
+        SearchError: Every provider failed.
+    """
+    chain = get_search_provider(settings) if settings else _default_search()
+    return chain.search(query, k)
+
+
+__all__ = [
+    "DuckDuckGoSearch",
+    "FallbackSearch",
+    "SearchError",
+    "SearchProvider",
+    "SearchProviderName",
+    "SearchResult",
+    "TavilySearch",
+    "get_search_provider",
+    "search",
+]

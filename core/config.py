@@ -13,16 +13,17 @@ Copy `.env.example` to `.env` and fill in your own values; `.env` is git-ignored
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from dotenv import load_dotenv
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 
 LLMProvider = Literal["groq", "gemini"]
+SearchProviderName = Literal["tavily", "ddgs"]
 
 
 class ConfigError(RuntimeError):
@@ -46,16 +47,33 @@ class Settings(BaseSettings):
     google_api_key: SecretStr | None = None
     gemini_model: str = "gemini-2.5-flash"
 
+    # --- Web search ---
+    # Providers tried in order; the next one is used when one fails or returns nothing.
+    # In .env: comma-separated, e.g. SEARCH_PROVIDERS=tavily,ddgs
+    search_providers: Annotated[list[SearchProviderName], NoDecode] = Field(
+        default_factory=lambda: ["tavily", "ddgs"], min_length=1
+    )
+    search_timeout: float = Field(default=10.0, gt=0, description="Seconds before a search call is abandoned.")
+    tavily_api_key: SecretStr | None = None
+
     # --- LangSmith tracing (the LangSmith SDK also reads these straight from the environment) ---
     langsmith_tracing: bool = False
     langsmith_api_key: SecretStr | None = None
     langsmith_project: str = "research-pilot"
 
-    def api_key_for(self, provider: LLMProvider) -> str:
+    @field_validator("search_providers", mode="before")
+    @classmethod
+    def _split_search_providers(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [name.strip().lower() for name in value.split(",") if name.strip()]
+        return value
+
+    def api_key_for(self, provider: LLMProvider | Literal["tavily"]) -> str:
         """Return the API key for `provider`, or raise ConfigError if it is not set."""
         env_var, secret = {
             "groq": ("GROQ_API_KEY", self.groq_api_key),
             "gemini": ("GOOGLE_API_KEY", self.google_api_key),
+            "tavily": ("TAVILY_API_KEY", self.tavily_api_key),
         }[provider]
         value = secret.get_secret_value().strip() if secret else ""
         if not value:
