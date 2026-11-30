@@ -4,13 +4,15 @@ Tracing is switched on by env vars in `.env` (LANGSMITH_TRACING, LANGSMITH_API_K
 LANGSMITH_PROJECT). `get_settings()` exports them so the LangSmith SDK picks them up.
 
 Every run should be tagged with module, version, topic and thread_id. Build the run
-config with `run_config()` and pass it to any graph, chain or LLM call:
+config with `run_config()` and pass it to the top-level call only (e.g. `graph.invoke`):
 
     from core.tracing import run_config
 
     cfg = run_config("research", topic="EV two-wheelers in India", thread_id="abc-123")
     graph.invoke(state, config=cfg)
-    llm.invoke(prompt, config=cfg)
+
+Do not pass it to `llm.invoke` inside nodes: child runs inherit the tags and metadata
+automatically, and passing it again would rename them to `run_name`.
 """
 
 from typing import Literal

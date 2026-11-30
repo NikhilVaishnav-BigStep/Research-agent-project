@@ -6,7 +6,7 @@ A multi-agent research and insights platform: give it a topic and it plans, sear
 
 | Folder    | Purpose                                                               |
 |-----------|-----------------------------------------------------------------------|
-| `core/`   | Shared building blocks: config loader, data models, LLM factory       |
+| `core/`   | Shared building blocks: config loader, data models, LLM factory, LangSmith run tagging |
 | `agents/` | LangGraph agents (research/report agent, analysis agent)              |
 | `tools/`  | Agent tools: web search, page fetching, content extraction            |
 | `kb/`     | Knowledge base: chunking, embeddings, vector store, RAG chatbot       |
