@@ -1,5 +1,6 @@
 # Mirrors [project.dependencies] in pyproject.toml (uv.lock holds exact pins).
 ddgs>=9.16.1
+httpx>=0.29.0
 langchain>=1.5.2
 langchain-google-genai>=4.5.3
 langchain-groq>=1.2.1
@@ -10,6 +11,7 @@ pydantic>=2.14.4
 pydantic-settings>=2.16.3
 python-dotenv>=1.2.4
 tavily-python>=0.8.5
+trafilatura>=2.4.0
 
 # Dev
 pytest>=9.2.0

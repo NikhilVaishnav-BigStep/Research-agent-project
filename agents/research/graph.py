@@ -8,10 +8,10 @@
     graph = build_research_graph()               # or build and invoke it yourself
     result = graph.invoke(new_research_state("EVs in India"))
 
-The planner (T007) and search (T008) nodes are real; the others are still stubs
-from agents/research/stubs.py until their tickets land. Pass `nodes=` to override
-any node, e.g. `{"planner": stubs.planner, "search": stubs.search}` to run without
-an LLM or network.
+The planner (T007), search (T008) and reader (T009) nodes are real; the others
+are still stubs from agents/research/stubs.py until their tickets land. Pass
+`nodes=` to override any node, e.g. `{"planner": stubs.planner, "search":
+stubs.search}` to run without an LLM or network.
 
 With `outline_approval=True` (opt-in; it needs a checkpointer), the run pauses after
 the planner for outline approval (T017, see agents/research/approval.py) and
@@ -33,6 +33,7 @@ from langgraph.types import RetryPolicy
 from agents.research import stubs
 from agents.research.approval import approve_outline
 from agents.research.planner import PlannerError, planner
+from agents.research.reader import reader
 from agents.research.search import search
 from agents.research.state import ResearchState, new_research_state
 from core.tracing import run_config
@@ -48,7 +49,7 @@ NODE_ORDER: tuple[str, ...] = ("planner", "search", "reader", "writer", "verify"
 DEFAULT_NODES: dict[str, NodeFn] = {
     "planner": planner,
     "search": search,
-    "reader": stubs.reader,
+    "reader": reader,
     "writer": stubs.writer,
     "verify": stubs.verify,
 }
