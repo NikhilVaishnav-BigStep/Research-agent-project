@@ -13,7 +13,9 @@ Design:
 * `outline` is the plan the user approves; its section IDs match the keys of `sections`.
 * `section_sources` maps a section ID to the queries the search node ran for it and
   the IDs of the sources it found (`S1`, `S2`, ...; see agents/research/search.py).
-  Merged by ID like `sections`, so one section can be re-searched on its own.
+  Merged by ID like `sections`, so one section can be re-searched on its own. An
+  entry with fewer than MIN_SOURCES_PER_SECTION sources is incomplete and is
+  searched again on the next run.
 * `feedback` and `errors` are append-only logs: nodes return only new entries.
 * `version` counts report content changes (section text, claims, sources). It uses
   the `add_version` reducer: a node returns the *increment* (normally `1`), never

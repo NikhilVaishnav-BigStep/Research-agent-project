@@ -1,9 +1,19 @@
 """Search node: per-section web queries -> sources with stable IDs (S1, S2, ...).
 
-For every outline section that has not been searched yet, the node runs
-QUERIES_PER_SECTION web searches (`build_queries`), turns the hits into `Source`s
-and records the queries and source IDs under `section_sources[section_id]`, so
-later nodes can read and write each section from its own sources.
+For every outline section that still needs sources, the node runs
+QUERIES_PER_SECTION web searches, turns the hits into `Source`s and records the
+queries and source IDs under `section_sources[section_id]`, so later nodes can
+read and write each section from its own sources.
+
+Queries (`query_candidates`, no LLM call) come from the section title, then its
+subtopics, then its description, then a generic "<title> overview" fallback, each
+anchored to the topic. So every section gets at least QUERIES_PER_SECTION queries
+even when an outline edit left it without subtopics or description.
+
+Minimum sources: each section should end with MIN_SOURCES_PER_SECTION unique
+sources. If the first queries find fewer, the node runs further candidates, up to
+MAX_QUERIES_PER_SECTION in total. A section that still falls short is logged to
+`errors` and stays incomplete (see re-searching below).
 
 Source IDs:
 
@@ -14,12 +24,15 @@ Source IDs:
   URLs continue from the highest existing `S<n>`, so re-searching one section
   never renumbers sources that other sections cite.
 
-Re-searching: sections that already have a `section_sources` entry are skipped.
-To search one section again, delete its entry (`{"section_sources": {id: None}}`).
+Re-searching: a section counts as done once its entry lists at least
+MIN_SOURCES_PER_SECTION sources. Sections without an entry, or with fewer sources
+(empty results, failed queries), are searched again on the next run; the new
+results are added to the ones already found, so their IDs stay the same. To
+search a complete section again, delete its entry
+(`{"section_sources": {id: None}}`).
 
 A query whose providers all fail (`SearchError`) is logged to `errors` and the
-run continues. If every query of a section fails, the section gets no
-`section_sources` entry, so running the node again retries it. Missing search configuration (`ConfigError`) and bugs propagate.
+run continues. Missing search configuration (`ConfigError`) and bugs propagate.
 """
 
 import logging
@@ -35,7 +48,9 @@ from tools.search import SearchError, SearchResult
 logger = logging.getLogger(__name__)
 
 NODE_NAME = "search"
-QUERIES_PER_SECTION = 2
+QUERIES_PER_SECTION = 2  # always run per section
+MIN_SOURCES_PER_SECTION = 3  # done-when: >= 3 unique sources per section
+MAX_QUERIES_PER_SECTION = 4  # extra queries stop here even if the minimum is not met
 RESULTS_PER_QUERY = 5
 MAX_QUERY_CHARS = 300  # Tavily rejects very long queries
 SOURCE_ID_PREFIX = "S"
@@ -61,26 +76,29 @@ def _with_topic(topic: str, text: str) -> str:
     return text if topic.casefold() in text.casefold() else f"{topic} {text}"
 
 
-def build_queries(topic: str, section: OutlineSection, n: int = QUERIES_PER_SECTION) -> list[str]:
-    """Up to `n` distinct web queries for one section: the section title first,
-    then its subtopics, each anchored to the topic."""
+def query_candidates(topic: str, section: OutlineSection) -> list[str]:
+    """Every distinct query for one section, best first: the title, the subtopics,
+    the description, then a generic "<title> overview" fallback, each anchored to
+    the topic. Always at least two."""
     topic = _clean(topic)
-    candidates = [section.title, *section.subtopics]
+    texts = [section.title, *section.subtopics, section.description, f"{section.title} overview"]
     queries: list[str] = []
     seen: set[str] = set()
-    for candidate in candidates:
-        text = _clean(candidate)
+    for raw in texts:
+        text = _clean(raw)
         if not text:
             continue
         query = _truncate(_with_topic(topic, text))
         key = query.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        queries.append(query)
-        if len(queries) == n:
-            break
+        if key not in seen:
+            seen.add(key)
+            queries.append(query)
     return queries
+
+
+def build_queries(topic: str, section: OutlineSection, n: int = QUERIES_PER_SECTION) -> list[str]:
+    """The first `n` of `query_candidates`."""
+    return query_candidates(topic, section)[:n]
 
 
 class SourceRegistry:
@@ -115,45 +133,64 @@ def make_search_node(
     *,
     queries_per_section: int = QUERIES_PER_SECTION,
     results_per_query: int = RESULTS_PER_QUERY,
+    min_sources: int = MIN_SOURCES_PER_SECTION,
+    max_queries: int = MAX_QUERIES_PER_SECTION,
 ):
-    """Search node using `search_fn(query, k)` (default: `tools.search.search`)."""
-    if queries_per_section < 1 or results_per_query < 1:
-        raise ValueError("queries_per_section and results_per_query must be at least 1")
+    """Search node using `search_fn(query, k)` (default: `tools.search.search`).
+
+    Each section runs `queries_per_section` queries, then more (up to `max_queries`)
+    while it has fewer than `min_sources` unique sources.
+    """
+    if min(queries_per_section, results_per_query, min_sources) < 1:
+        raise ValueError("queries_per_section, results_per_query and min_sources must be at least 1")
+    if max_queries < queries_per_section:
+        raise ValueError("max_queries must be at least queries_per_section")
 
     def search(state: ResearchState) -> dict[str, Any]:
         outline = state.get("outline")
         if outline is None:
             return {}
         run = search_fn or _web_search
-        done = state.get("section_sources") or {}
+        existing = state.get("section_sources") or {}
         registry = SourceRegistry(state.get("sources") or {})
         section_sources: dict[str, SectionSources] = {}
         errors: list[ErrorRecord] = []
 
         for section in outline.sections:
-            if section.id in done:
-                continue
-            queries = build_queries(outline.topic, section, queries_per_section)
-            source_ids: list[str] = []
-            answered = False  # did any query get an answer (even an empty one)?
-            for query in queries:
+            previous = existing.get(section.id)
+            if previous is not None and len(previous.source_ids) >= min_sources:
+                continue  # done
+            # Retrying an incomplete section keeps what it already found (stable IDs).
+            source_ids = list(previous.source_ids) if previous else []
+            queries_run = list(previous.queries) if previous else []
+            ran = 0
+            for query in query_candidates(outline.topic, section):
+                if ran >= max_queries or (ran >= queries_per_section and len(source_ids) >= min_sources):
+                    break
+                ran += 1
+                if query not in queries_run:
+                    queries_run.append(query)
                 try:
                     results = run(query, results_per_query)
                 except SearchError as exc:
                     logger.warning("Search failed for section %r, query %r: %s", section.id, query, exc)
                     errors.append(ErrorRecord(node=NODE_NAME, message=f"[{section.id}] {exc}"))
                     continue
-                answered = True
                 for result in results:
                     source_id = registry.add(result)
                     if source_id not in source_ids:
                         source_ids.append(source_id)
-            if not answered:
-                # Every query failed (likely transient): leave the section unsearched so a re-run retries it.
-                continue
-            if not source_ids:
-                errors.append(ErrorRecord(node=NODE_NAME, message=f"[{section.id}] no sources found"))
-            section_sources[section.id] = SectionSources(queries=queries, source_ids=source_ids)
+            if len(source_ids) < min_sources:
+                errors.append(
+                    ErrorRecord(
+                        node=NODE_NAME,
+                        message=(
+                            f"[{section.id}] found {len(source_ids)} of {min_sources} required unique "
+                            "sources; the section will be searched again on the next run"
+                        ),
+                    )
+                )
+            section_sources[section.id] = SectionSources(queries=queries_run, source_ids=source_ids)
 
         update: dict[str, Any] = {}
         if section_sources:

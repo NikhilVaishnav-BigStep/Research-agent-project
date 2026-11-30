@@ -1,7 +1,11 @@
 # T008: Search node (per-section queries + source IDs)
 
 **Ticket:** T008. Search node: per-section queries + source IDs.
-**Done when:** 2 queries per section, URLs de-duplicated, stable source IDs assigned (`S1`, `S2`, ...).
+**Done when:** 2 queries per section, ≥3 unique sources per section, URLs de-duplicated, stable source IDs
+assigned (`S1`, `S2`, ...).
+
+> Review on PR #11 (Tanishq): the ≥3-sources criterion was missing from this plan, sections without
+> subtopics got only 1 query, and empty-result sections were never retried. All three are addressed below.
 **Depends on:** T005 (`tools/search.py`), T006 (`ResearchState`), T007 (planner / outline).
 **Branch:** `feat/T008-search-node`
 
@@ -16,19 +20,22 @@ section so the reader (T009) and writer (T010) can work section by section.
 
 ### Queries (no LLM call)
 
-`build_queries(topic, section, n=2)` builds queries deterministically from the
-outline, in this order of preference:
+`query_candidates(topic, section)` lists every distinct query for a section, best
+first: the section title, its subtopics, its description, then a generic
+`"<title> overview"`. Each is anchored to the topic (skipped when the text already
+contains it), whitespace-normalized, de-duplicated case-insensitively and capped
+at `MAX_QUERY_CHARS`. Because of the description and overview fallbacks, a section
+left with no subtopics by an outline edit (T017) still gets 2 queries.
+`build_queries(topic, section, n)` returns the first `n`.
 
-1. `"{topic} {section title}"` (broad query for the section)
-2. `"{topic} {subtopic}"` for each subtopic (the planner prompt already makes
-   subtopics specific and searchable). The topic prefix is skipped when the
-   subtopic already contains the topic.
+### Minimum sources per section
 
-Candidates are whitespace-normalized, de-duplicated case-insensitively, capped at
-`MAX_QUERY_CHARS` (Tavily rejects very long queries) and the first `n` kept. The
-planner guarantees at least one subtopic per section, so every section gets 2
-queries. No LLM call keeps the node cheap, deterministic and testable; LLM query
-rewriting can be added later behind the same function if quality needs it.
+* `QUERIES_PER_SECTION = 2` queries always run.
+* While a section has fewer than `MIN_SOURCES_PER_SECTION = 3` unique sources, the
+  next candidates run too, up to `MAX_QUERIES_PER_SECTION = 4` in total.
+* If it still falls short, `errors` gets
+  `[<section>] found N of 3 required unique sources; ...` and the section stays
+  incomplete (see below). A source shared with another section counts for both.
 
 ### Source IDs: `S1`, `S2`, ...
 
@@ -59,17 +66,17 @@ rewriting can be added later behind the same function if quality needs it.
 `make_search_node(search_fn=None, *, queries_per_section=2, results_per_query=5)`
 returns the node; `search` is the default instance used by the graph.
 
-* Searches only outline sections that have **no** `section_sources` entry yet.
-  Running the node again is a no-op; deleting one section's entry
-  (`{"section_sources": {"<id>": None}}`) re-searches just that section.
+* A section is **done** once its `section_sources` entry lists ≥ 3 sources; done
+  sections are skipped, so running the node again is cheap.
+* Sections with no entry, or with fewer than 3 sources (empty results, failed
+  queries), are searched again on the next run. Earlier sources and queries are
+  kept and extended, so their IDs stay the same. Deleting a complete section's
+  entry (`{"section_sources": {"<id>": None}}`) forces a re-search of just that section.
 * `search_fn` defaults to `tools.search.search` (provider chain from config), so
   switching providers stays a config change.
 * A query whose providers all fail (`SearchError`) is logged to `errors` and the
-  node continues; a section that ends up with no sources is also logged. If
-  *every* query of a section fails, the section is left without a
-  `section_sources` entry so a re-run retries it (failures are usually transient
-  rate limits / timeouts); an answered-but-empty search is recorded as done. Config
-  errors (`ConfigError`, no provider configured) and bugs propagate.
+  node continues with the next query. Config errors (`ConfigError`, no provider
+  configured) and bugs propagate.
 * Returns `sources` (new sources only), `section_sources` (searched sections only),
   `errors`, and `version: 1` when new sources were added (sources are report content).
 
@@ -93,15 +100,21 @@ node's default web search with an offline stub so no test can reach the network.
 
 ## Tests
 
-* 2 queries per section; topic prefix; de-duplicated queries; fallback when a section has one subtopic.
-* IDs `S1..Sn` in first-seen order; duplicate URLs (incl. trailing slash / fragment / case) share an ID.
-* Same URL across two sections: one source, listed under both.
-* Re-run with existing sources: known URLs keep IDs, new ones continue numbering.
-* Already-searched sections are skipped; deleting an entry re-searches only that section.
-* `SearchError` on one query is logged and the other query still runs; empty sections logged;
-  a section whose queries all failed is left unsearched and retried on the next run.
-* `ConfigError` propagates; no outline returns no update.
-* Full graph run (fake planner + fake search) produces sources and `section_sources`; checkpoint round-trip.
+* Queries: title then subtopic; topic prefix not repeated; duplicates/blanks
+  skipped; description fallback, then overview fallback (always 2); truncation.
+* IDs `S1..Sn` in first-seen order; duplicate URLs (trailing slash / fragment /
+  case) share an ID; a URL found for two sections is one source listed under both;
+  known URLs keep their IDs across runs.
+* Minimum: extra queries until 3 unique sources; both base queries always run;
+  shortfall logged after 4 queries; stops when candidates run out; shared sources
+  count for both sections.
+* Retries: complete sections skipped; empty-result and all-failed sections are
+  searched again on the next run; a retry keeps earlier sources and IDs.
+* `SearchError` on one query is logged and the others still run; `ConfigError`
+  propagates; invalid arguments rejected.
+* Graph: real node by default; search results per section; HITL re-search of one
+  section; replan clears `section_sources`; checkpoint round-trip; an edited
+  outline (T017) is searched section by section.
 
 ## Out of scope
 

@@ -123,7 +123,8 @@ def test_edited_outline_is_searched_section_by_section():
         graph, "t1", sections=[{"title": "Background", "subtopics": ["early EVs"]}, {"title": "Charging"}]
     )
     assert list(result["section_sources"]) == ["background", "charging"]
-    assert result["section_sources"]["background"].queries == ["EVs Background", "early EVs"]
+    assert result["section_sources"]["background"].queries[:2] == ["EVs Background", "early EVs"]
+    assert result["section_sources"]["charging"].queries[:2] == ["EVs Charging", "EVs Charging overview"]
 
 
 def test_rename_can_keep_section_id():
