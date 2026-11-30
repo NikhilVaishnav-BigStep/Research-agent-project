@@ -1,9 +1,24 @@
 [project]
 name = "research-agent-project"
 version = "0.1.0"
+description = "ResearchPilot: a multi-agent research & insights platform"
 requires-python = ">=3.11"
 dependencies = [
     "langchain>=1.5.2",
+    "langchain-google-genai>=4.5.3",
+    "langchain-groq>=1.2.1",
     "langgraph>=1.2.24",
     "langsmith>=0.16.3",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.3",
+    "python-dotenv>=1.2.4",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

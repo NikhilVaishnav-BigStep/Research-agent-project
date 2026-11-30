@@ -1,0 +1,78 @@
+"""Application configuration loaded from environment variables and `.env`.
+
+Usage:
+    from core.config import get_settings
+
+    settings = get_settings()
+    settings.llm_provider          # "groq" | "gemini"
+    settings.api_key_for("groq")   # plain str, or raises ConfigError
+
+API keys are stored as `SecretStr` so they never show up in logs or reprs.
+Copy `.env.example` to `.env` and fill in your own values; `.env` is git-ignored.
+"""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_FILE = PROJECT_ROOT / ".env"
+
+LLMProvider = Literal["groq", "gemini"]
+
+
+class ConfigError(RuntimeError):
+    """Raised when required configuration (e.g. an API key) is missing."""
+
+
+class Settings(BaseSettings):
+    """All runtime settings. Field names map to upper-case env vars (e.g. `groq_model` -> `GROQ_MODEL`)."""
+
+    model_config = SettingsConfigDict(extra="ignore")
+
+    # --- LLM selection ---
+    llm_provider: LLMProvider = "groq"
+    llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+
+    # --- Groq ---
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "llama-3.3-70b-versatile"
+
+    # --- Google Gemini ---
+    google_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-2.5-flash"
+
+    # --- LangSmith tracing (the LangSmith SDK also reads these straight from the environment) ---
+    langsmith_tracing: bool = False
+    langsmith_api_key: SecretStr | None = None
+    langsmith_project: str = "research-pilot"
+
+    def api_key_for(self, provider: LLMProvider) -> str:
+        """Return the API key for `provider`, or raise ConfigError if it is not set."""
+        env_var, secret = {
+            "groq": ("GROQ_API_KEY", self.groq_api_key),
+            "gemini": ("GOOGLE_API_KEY", self.google_api_key),
+        }[provider]
+        value = secret.get_secret_value().strip() if secret else ""
+        if not value:
+            raise ConfigError(f"{env_var} is not set. Add it to your .env file (see .env.example).")
+        return value
+
+    def model_for(self, provider: LLMProvider) -> str:
+        """Return the configured model name for `provider`."""
+        return {"groq": self.groq_model, "gemini": self.gemini_model}[provider]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Load `.env` into the process environment (without overriding real env vars) and return cached Settings.
+
+    Loading into `os.environ` (rather than only into Settings) lets libraries such as
+    LangSmith pick up their own variables. Call `get_settings.cache_clear()` to reload.
+    """
+    load_dotenv(ENV_FILE, override=False)
+    return Settings()
