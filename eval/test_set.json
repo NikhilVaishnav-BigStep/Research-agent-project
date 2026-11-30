@@ -1,0 +1,318 @@
+{
+  "version": 1,
+  "description": "Fixed evaluation test set (T039). Each topic has expected aspects a good report should cover, plus chatbot questions: answerable ones a good report on the topic should contain, and unanswerable ones the chatbot must decline.",
+  "topics": [
+    {
+      "id": "topic_01",
+      "topic": "State of electric two-wheelers in India",
+      "domain": "Transport & Energy",
+      "expected_aspects": [
+        "Market size and sales growth",
+        "Key manufacturers and market share",
+        "Government policy and subsidies (e.g. FAME, PLI)",
+        "Charging and battery-swapping infrastructure",
+        "Battery technology, cost and safety concerns",
+        "Consumer adoption barriers and outlook"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "Which companies are the leading electric two-wheeler makers in India?",
+          "What government schemes support electric two-wheeler adoption in India?",
+          "What are the main barriers stopping consumers from buying electric two-wheelers?",
+          "How is charging or battery-swapping infrastructure developing for electric two-wheelers?",
+          "What safety concerns have been raised about electric two-wheeler batteries?"
+        ],
+        "unanswerable": [
+          "What is the recipe for a traditional Hyderabadi biryani?",
+          "What is the home address of the CEO of the largest electric two-wheeler maker?"
+        ]
+      }
+    },
+    {
+      "id": "topic_02",
+      "topic": "Telemedicine adoption in rural healthcare",
+      "domain": "Healthcare",
+      "expected_aspects": [
+        "Current adoption levels and growth",
+        "Key platforms and government programs",
+        "Connectivity and digital-literacy barriers",
+        "Quality of care and patient outcomes",
+        "Regulation, privacy and data protection",
+        "Cost and access benefits for rural patients"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "What are the main benefits of telemedicine for rural patients?",
+          "What infrastructure challenges limit telemedicine in rural areas?",
+          "Which government programs or platforms promote telemedicine?",
+          "What privacy or data-protection issues does telemedicine raise?",
+          "How does telemedicine affect the quality of care compared with in-person visits?"
+        ],
+        "unanswerable": [
+          "Who won the most recent FIFA World Cup?",
+          "What was the blood pressure reading of the first patient treated on a rural telemedicine platform?"
+        ]
+      }
+    },
+    {
+      "id": "topic_03",
+      "topic": "Growth of UPI and digital payments",
+      "domain": "Finance & Fintech",
+      "expected_aspects": [
+        "Transaction volume and value trends",
+        "Key players and market concentration",
+        "Role of NPCI and regulation",
+        "Merchant and small-business adoption",
+        "Fraud, security and consumer protection",
+        "International expansion and future features"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "What role does NPCI play in the UPI ecosystem?",
+          "Which apps handle the largest share of UPI transactions?",
+          "How has UPI changed payments for small merchants?",
+          "What types of fraud are common in digital payments?",
+          "In which other countries is UPI being introduced?"
+        ],
+        "unanswerable": [
+          "What is the boiling point of water at the top of Mount Everest?",
+          "What is the UPI PIN of the account that made the first UPI transaction?"
+        ]
+      }
+    },
+    {
+      "id": "topic_04",
+      "topic": "Generative AI in software development",
+      "domain": "Technology & AI",
+      "expected_aspects": [
+        "Popular AI coding tools and their capabilities",
+        "Developer productivity evidence",
+        "Code quality and security risks",
+        "Impact on developer jobs and skills",
+        "Enterprise adoption and governance",
+        "Licensing, copyright and IP concerns"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "What are some widely used AI coding assistants?",
+          "What evidence exists on how AI tools affect developer productivity?",
+          "What security risks can AI-generated code introduce?",
+          "How are AI coding tools changing the skills developers need?",
+          "What copyright or licensing concerns surround AI-generated code?"
+        ],
+        "unanswerable": [
+          "What is the capital city of Australia?",
+          "How many lines of code did a specific engineer at a named company write with AI last Tuesday?"
+        ]
+      }
+    },
+    {
+      "id": "topic_05",
+      "topic": "Precision agriculture and smart farming",
+      "domain": "Agriculture",
+      "expected_aspects": [
+        "Key technologies (drones, IoT sensors, satellite imagery)",
+        "Impact on yields and input costs",
+        "Adoption among small and marginal farmers",
+        "Data ownership and digital-divide issues",
+        "Government and agritech startup initiatives",
+        "Environmental and sustainability benefits"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "What technologies are used in precision agriculture?",
+          "How does precision agriculture affect crop yields or input costs?",
+          "Why is adoption harder for small farmers?",
+          "What environmental benefits can smart farming provide?",
+          "What role do agritech startups play in smart farming?"
+        ],
+        "unanswerable": [
+          "Who wrote the novel Pride and Prejudice?",
+          "What crop did a specific named farmer plant on their field this season?"
+        ]
+      }
+    },
+    {
+      "id": "topic_06",
+      "topic": "Impact of climate change on coastal cities",
+      "domain": "Environment & Climate",
+      "expected_aspects": [
+        "Sea-level rise projections",
+        "Flooding and extreme-weather risks",
+        "Economic and infrastructure damage",
+        "Effects on vulnerable populations and migration",
+        "Adaptation strategies (sea walls, mangroves, planning)",
+        "Policy and funding for climate resilience"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "How is sea-level rise expected to affect coastal cities?",
+          "What adaptation strategies are coastal cities using?",
+          "Which populations are most vulnerable to coastal flooding?",
+          "What economic damage do coastal climate impacts cause?",
+          "How are climate-resilience projects in coastal cities funded?"
+        ],
+        "unanswerable": [
+          "What is the plot of the movie Inception?",
+          "What will the exact sea level be at a specific beach on 1 January 2075 at noon?"
+        ]
+      }
+    },
+    {
+      "id": "topic_07",
+      "topic": "Commercial space industry and private launch companies",
+      "domain": "Space & Aerospace",
+      "expected_aspects": [
+        "Major private launch companies",
+        "Reusable rockets and falling launch costs",
+        "Satellite constellations and broadband",
+        "Government policy and private-sector opening",
+        "Space debris and sustainability concerns",
+        "Market size and investment trends"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "Which private companies are major players in commercial space launch?",
+          "How have reusable rockets changed launch costs?",
+          "What are satellite constellations used for?",
+          "What concerns exist about space debris?",
+          "How have governments opened the space sector to private companies?"
+        ],
+        "unanswerable": [
+          "What is the chemical formula of table salt?",
+          "What did an astronaut eat for breakfast on their third day in orbit?"
+        ]
+      }
+    },
+    {
+      "id": "topic_08",
+      "topic": "EdTech and online learning after the pandemic",
+      "domain": "Education",
+      "expected_aspects": [
+        "Growth and post-pandemic slowdown of EdTech",
+        "Major platforms and business models",
+        "Learning outcomes and effectiveness evidence",
+        "Digital divide and access inequality",
+        "Hybrid learning in schools and universities",
+        "Regulation and consumer-protection issues"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "How did EdTech demand change after the pandemic?",
+          "What business models do EdTech companies use?",
+          "What does evidence say about learning outcomes from online learning?",
+          "How does the digital divide affect online learning?",
+          "What consumer-protection concerns have been raised about EdTech?"
+        ],
+        "unanswerable": [
+          "How many players are on a cricket team?",
+          "What grade did a particular named student get in their online maths exam?"
+        ]
+      }
+    },
+    {
+      "id": "topic_09",
+      "topic": "Quick commerce and 10-minute grocery delivery",
+      "domain": "Retail & E-commerce",
+      "expected_aspects": [
+        "Key players and market growth",
+        "Dark-store operating model",
+        "Unit economics and profitability",
+        "Impact on local kirana stores",
+        "Delivery-worker conditions and safety",
+        "Consumer behaviour and future outlook"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "Which companies lead the quick-commerce market?",
+          "What is a dark store and how does it work?",
+          "Are quick-commerce companies profitable?",
+          "How does quick commerce affect neighbourhood kirana stores?",
+          "What concerns exist about delivery workers in quick commerce?"
+        ],
+        "unanswerable": [
+          "What is the tallest mountain in Africa?",
+          "What did a specific customer order from a quick-commerce app last night?"
+        ]
+      }
+    },
+    {
+      "id": "topic_10",
+      "topic": "Ransomware threats to businesses",
+      "domain": "Cybersecurity",
+      "expected_aspects": [
+        "Trends in ransomware attacks",
+        "Common attack vectors",
+        "Major incidents and their impact",
+        "Ransom payments and cryptocurrency",
+        "Prevention and incident-response best practices",
+        "Regulation and reporting requirements"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "How do ransomware attackers usually gain access to systems?",
+          "What are some well-known ransomware incidents?",
+          "Why is cryptocurrency linked to ransomware payments?",
+          "What steps can businesses take to prevent ransomware attacks?",
+          "What reporting rules apply to companies hit by ransomware?"
+        ],
+        "unanswerable": [
+          "Who painted the Mona Lisa?",
+          "What is the private decryption key used in a specific ransomware attack?"
+        ]
+      }
+    },
+    {
+      "id": "topic_11",
+      "topic": "Urban water scarcity and management",
+      "domain": "Water & Urban Infrastructure",
+      "expected_aspects": [
+        "Causes of urban water scarcity",
+        "Groundwater depletion",
+        "Cities facing water crises",
+        "Rainwater harvesting and water recycling",
+        "Water pricing and governance",
+        "Smart water-management technologies"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "What causes water scarcity in cities?",
+          "Why is groundwater depletion a concern?",
+          "Which cities have faced serious water crises?",
+          "How can rainwater harvesting help cities?",
+          "What technologies help cities manage water better?"
+        ],
+        "unanswerable": [
+          "What is the speed of light in a vacuum?",
+          "How many litres of water did a specific household use yesterday?"
+        ]
+      }
+    },
+    {
+      "id": "topic_12",
+      "topic": "Rooftop solar adoption for homes",
+      "domain": "Renewable Energy",
+      "expected_aspects": [
+        "Adoption trends and installed capacity",
+        "Costs, payback period and financing",
+        "Government subsidies and net metering",
+        "Grid integration challenges",
+        "Installer ecosystem and quality issues",
+        "Consumer awareness and barriers"
+      ],
+      "chat_qa": {
+        "answerable": [
+          "How long does it typically take for rooftop solar to pay back its cost?",
+          "What is net metering and how does it work?",
+          "What government subsidies exist for rooftop solar?",
+          "What challenges does rooftop solar create for the electricity grid?",
+          "What stops households from installing rooftop solar?"
+        ],
+        "unanswerable": [
+          "Which planet is closest to the Sun?",
+          "How much electricity did a specific named family's rooftop panels generate last month?"
+        ]
+      }
+    }
+  ]
+}
