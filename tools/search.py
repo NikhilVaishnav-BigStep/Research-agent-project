@@ -10,18 +10,23 @@ whichever provider actually answered:
     sources = [r.to_source() for r in results]      # -> core.models.Source
 
 Providers are tried in the order of `SEARCH_PROVIDERS` (default `tavily,ddgs`). If one
-raises (rate limit, quota exhausted, bad key, network error, timeout) or returns no
-results, the next one is tried. `SearchError` is raised only when every provider fails.
-Tavily is skipped with a warning when `TAVILY_API_KEY` is not set, so DuckDuckGo alone
-works with no keys at all.
+fails (rate limit, quota exhausted, bad key, HTTP/network error, or no answer within
+`SEARCH_TIMEOUT` seconds) or returns no results, the next one is tried. `SearchError` is
+raised only when every provider fails. Tavily is skipped with a warning when
+`TAVILY_API_KEY` is not set, so DuckDuckGo alone works with no keys at all.
+
+Only provider/network failures trigger fallback: adapters translate their library's
+errors into `SearchProviderError`, and `OSError` covers connection errors and timeouts.
+Any other exception is a bug and propagates.
 
 To add a provider: add its name to `SearchProviderName` (and any settings) in
-core/config.py, write a class with `name` and `search(query, k)`, and register a
-builder in `_BUILDERS`.
+core/config.py, write a class with `name` and `search(query, k)` that raises
+`SearchProviderError` for its library's failures, and register a builder in `_BUILDERS`.
 """
 
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from functools import lru_cache
 from typing import Any, Protocol
 
@@ -34,9 +39,26 @@ logger = logging.getLogger(__name__)
 
 TAVILY_MAX_RESULTS = 20  # Tavily API upper limit for max_results
 
+# Explicit ddgs engines: every text engine except Grokipedia (AI-generated), which the
+# default "auto" queries first. ddgs queries them in this order and stops once it has
+# enough results, so fast, rarely-blocked engines go first; DuckDuckGo and Brave often
+# time out or return 429 for automated clients, so relying on them alone is fragile.
+DDGS_BACKEND = "wikipedia,mojeek,yahoo,startpage,brave,duckduckgo"
+# Message ddgs raises when the engines answered but found nothing (it never returns []).
+DDGS_NO_RESULTS = "No results found."
+
 
 class SearchError(RuntimeError):
     """Raised when every configured search provider failed."""
+
+
+class SearchProviderError(Exception):
+    """A provider's own failure (rate limit, quota, bad key, HTTP error...). Triggers fallback."""
+
+
+# Failures that move the chain on to the next provider. OSError covers ConnectionError,
+# TimeoutError (including the per-provider deadline) and requests' RequestException.
+FALLBACK_ERRORS = (SearchProviderError, OSError)
 
 
 class SearchResult(BaseModel):
@@ -69,6 +91,11 @@ def _check_args(query: str, k: int) -> None:
         raise ValueError(f"k must be at least 1, got {k}")
 
 
+def _items(raw: Any) -> list[Mapping[str, Any]]:
+    """The dict items of a provider's result list; anything else (None, strings...) is skipped."""
+    return [item for item in raw or [] if isinstance(item, Mapping)]
+
+
 def _to_results(raw: Iterable[Mapping[str, Any]], provider: str, k: int) -> list[SearchResult]:
     """Build up to `k` SearchResults, skipping malformed hits and duplicate URLs."""
     results: list[SearchResult] = []
@@ -94,6 +121,13 @@ def _to_results(raw: Iterable[Mapping[str, Any]], provider: str, k: int) -> list
     return results
 
 
+def _describe(exc: BaseException) -> str:
+    """`Type: message` of the underlying error (unwrapping SearchProviderError)."""
+    if isinstance(exc, SearchProviderError) and exc.__cause__ is not None:
+        exc = exc.__cause__
+    return f"{type(exc).__name__}: {exc}"
+
+
 class TavilySearch:
     """Tavily search API (needs `TAVILY_API_KEY`)."""
 
@@ -109,11 +143,32 @@ class TavilySearch:
         self._timeout = timeout
 
     def search(self, query: str, k: int = 5) -> list[SearchResult]:
+        from requests import RequestException
+        from tavily.errors import (
+            BadRequestError,
+            ForbiddenError,
+            InvalidAPIKeyError,
+            MissingAPIKeyError,
+            UsageLimitExceededError,
+        )
+        from tavily.errors import TimeoutError as TavilyTimeoutError
+
         _check_args(query, k)
-        response = self._client.search(query, max_results=min(k, TAVILY_MAX_RESULTS), timeout=self._timeout)
+        try:
+            response = self._client.search(query, max_results=min(k, TAVILY_MAX_RESULTS), timeout=self._timeout)
+        except (
+            UsageLimitExceededError,  # rate limit / quota (incl. TavilyKeylessLimitError)
+            InvalidAPIKeyError,
+            ForbiddenError,
+            BadRequestError,
+            MissingAPIKeyError,
+            TavilyTimeoutError,
+            RequestException,  # other HTTP status errors, connection errors, bad JSON
+        ) as exc:
+            raise SearchProviderError(str(exc)) from exc
         raw = (
             {"title": r.get("title"), "url": r.get("url"), "snippet": r.get("content")}
-            for r in response.get("results", [])
+            for r in _items(response.get("results"))
         )
         return _to_results(raw, self.name, k)
 
@@ -123,44 +178,73 @@ class DuckDuckGoSearch:
 
     name = "ddgs"
 
-    def __init__(self, timeout: float = 10.0, region: str = "us-en") -> None:
+    def __init__(self, timeout: float = 10.0, region: str = "us-en", backend: str = DDGS_BACKEND) -> None:
         self._timeout = timeout
         self._region = region
+        self._backend = backend
 
     def search(self, query: str, k: int = 5) -> list[SearchResult]:
         from ddgs import DDGS
+        from ddgs.exceptions import DDGSException
 
         _check_args(query, k)
-        hits = DDGS(timeout=self._timeout).text(query, region=self._region, max_results=k)
-        raw = ({"title": h.get("title"), "url": h.get("href"), "snippet": h.get("body")} for h in hits or [])
+        try:
+            hits = DDGS(timeout=self._timeout).text(
+                query, region=self._region, backend=self._backend, max_results=k
+            )
+        except DDGSException as exc:
+            if str(exc) == DDGS_NO_RESULTS:
+                return []
+            raise SearchProviderError(str(exc)) from exc  # rate limit, timeout, engine errors
+        raw = ({"title": h.get("title"), "url": h.get("href"), "snippet": h.get("body")} for h in _items(hits))
         return _to_results(raw, self.name, k)
 
 
 class FallbackSearch:
-    """Try each provider in order until one returns results."""
+    """Try each provider in order until one returns results.
 
-    def __init__(self, providers: Sequence[SearchProvider]) -> None:
+    With `timeout`, each provider gets at most that many seconds before it counts as
+    failed and the next one is tried. Python threads cannot be killed, so a provider that
+    overruns keeps working in the background until its own client timeouts fire; its
+    result is discarded.
+    """
+
+    def __init__(self, providers: Sequence[SearchProvider], timeout: float | None = None) -> None:
         if not providers:
             raise ValueError("FallbackSearch needs at least one provider")
         self.providers = list(providers)
+        self.timeout = timeout
         self.name = "+".join(p.name for p in self.providers)
+
+    def _call(self, provider: SearchProvider, query: str, k: int) -> list[SearchResult]:
+        if self.timeout is None:
+            return provider.search(query, k)
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"search-{provider.name}")
+        try:
+            future = executor.submit(provider.search, query, k)
+            done, _ = wait([future], timeout=self.timeout)
+            if not done:
+                raise TimeoutError(f"no response within {self.timeout:g}s")
+            return future.result()
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def search(self, query: str, k: int = 5) -> list[SearchResult]:
         """Return results from the first provider that succeeds with a non-empty list.
 
         Returns [] if at least one provider answered but none found anything.
-        Raises SearchError if every provider raised.
+        Raises SearchError if every provider failed.
         """
         _check_args(query, k)
         errors: list[str] = []
         for provider in self.providers:
             try:
-                results = provider.search(query, k)
-            except Exception as exc:  # any provider failure (rate limit, quota, network...) -> next provider
-                errors.append(f"{provider.name}: {type(exc).__name__}: {exc}")
+                results = self._call(provider, query, k)
+            except FALLBACK_ERRORS as exc:
+                errors.append(f"{provider.name}: {_describe(exc)}")
                 logger.warning(
-                    "Search provider %r failed for query %r (%s: %s); trying next provider",
-                    provider.name, query, type(exc).__name__, exc,
+                    "Search provider %r failed for query %r (%s); trying next provider",
+                    provider.name, query, _describe(exc),
                 )
                 continue
             if results:
@@ -204,7 +288,7 @@ def get_search_provider(settings: Settings | None = None) -> FallbackSearch:
             logger.warning("Skipping search provider %r: %s", name, exc)
     if not providers:
         raise ConfigError("No usable search provider configured. " + "; ".join(skipped))
-    return FallbackSearch(providers)
+    return FallbackSearch(providers, timeout=settings.search_timeout)
 
 
 @lru_cache
@@ -230,6 +314,7 @@ __all__ = [
     "FallbackSearch",
     "SearchError",
     "SearchProvider",
+    "SearchProviderError",
     "SearchProviderName",
     "SearchResult",
     "TavilySearch",

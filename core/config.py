@@ -53,7 +53,9 @@ class Settings(BaseSettings):
     search_providers: Annotated[list[SearchProviderName], NoDecode] = Field(
         default_factory=lambda: ["tavily", "ddgs"], min_length=1
     )
-    search_timeout: float = Field(default=10.0, gt=0, description="Seconds before a search call is abandoned.")
+    search_timeout: float = Field(
+        default=10.0, gt=0, description="Max seconds each search provider gets before the next one is tried."
+    )
     tavily_api_key: SecretStr | None = None
 
     # --- LangSmith tracing (the LangSmith SDK also reads these straight from the environment) ---

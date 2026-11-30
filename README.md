@@ -40,7 +40,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `GOOGLE_API_KEY`    | –                         | Required when using Gemini                   |
 | `GEMINI_MODEL`      | `gemini-2.5-flash`        | Gemini model name                            |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
-| `SEARCH_TIMEOUT`    | `10`                      | Seconds before a search call is abandoned    |
+| `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `TAVILY_API_KEY`    | –                         | Tavily key; Tavily is skipped when empty     |
 | `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
@@ -70,7 +70,7 @@ for r in results:
 sources = [r.to_source() for r in results]        # -> core.models.Source
 ```
 
-Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, quota, bad key, network error, timeout) or returns nothing, DuckDuckGo (`ddgs`) is used automatically and a warning is logged. `SearchError` is raised only if every provider fails. With no `TAVILY_API_KEY`, search runs on DuckDuckGo alone.
+Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, quota, bad key, network error, timeout) or returns nothing, DuckDuckGo (`ddgs`) is used automatically (a failure is logged as a warning, an empty result at info level). Each provider gets at most `SEARCH_TIMEOUT` seconds. `SearchError` is raised only if every provider fails. With no `TAVILY_API_KEY`, search runs on DuckDuckGo alone.
 
 ## Contributing
 
