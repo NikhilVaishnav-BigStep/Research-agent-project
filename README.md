@@ -27,6 +27,22 @@ uv run pytest      # run the tests
 
 Without uv: `python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`.
 
+## Environment variables
+
+Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `core.config.get_settings()`; real environment variables take precedence over `.env`.
+
+| Variable            | Default                   | Description                                  |
+|---------------------|---------------------------|----------------------------------------------|
+| `LLM_PROVIDER`      | `groq`                    | Default chat model provider: `groq` or `gemini` |
+| `LLM_TEMPERATURE`   | `0`                       | Sampling temperature (0–2)                   |
+| `GROQ_API_KEY`      | –                         | Required when using Groq                     |
+| `GROQ_MODEL`        | `llama-3.3-70b-versatile` | Groq model name                              |
+| `GOOGLE_API_KEY`    | –                         | Required when using Gemini                   |
+| `GEMINI_MODEL`      | `gemini-2.5-flash`        | Gemini model name                            |
+| `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
+| `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
+| `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
+
 ## Contributing
 
 - `main` is protected: work on a branch and open a pull request.

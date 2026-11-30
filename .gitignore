@@ -1,18 +1,37 @@
-# Environment files
+# Environment files and secrets (only .env.example is committed)
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+credentials*.json
+service-account*.json
 
 # Operating system and editor files
 .DS_Store
 .vscode/
 .idea/
 
-# Common generated files
+# Python
 .venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local data: vector stores, checkpoints, logs
+chroma_db/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# Common generated files
 node_modules/
 dist/
 build/
 coverage/
+.coverage
+htmlcov/
