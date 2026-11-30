@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     )
     tavily_api_key: SecretStr | None = None
 
+    # --- LangGraph checkpoints (pause/resume runs by thread_id) ---
+    # Relative paths are resolved against the project root.
+    checkpoint_db: Path = Path("data/checkpoints.sqlite")
+
     # --- LangSmith tracing (the LangSmith SDK also reads these straight from the environment) ---
     langsmith_tracing: bool = False
     langsmith_api_key: SecretStr | None = None
@@ -81,6 +85,11 @@ class Settings(BaseSettings):
         if not value:
             raise ConfigError(f"{env_var} is not set. Add it to your .env file (see .env.example).")
         return value
+
+    def checkpoint_db_path(self) -> Path:
+        """Absolute path of the checkpoint database (relative paths are under the project root)."""
+        path = self.checkpoint_db.expanduser()
+        return path if path.is_absolute() else PROJECT_ROOT / path
 
     def model_for(self, provider: LLMProvider) -> str:
         """Return the configured model name for `provider`."""

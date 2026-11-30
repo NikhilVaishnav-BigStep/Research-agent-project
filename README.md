@@ -42,6 +42,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `TAVILY_API_KEY`    | –                         | Tavily key; Tavily is skipped when empty     |
+| `CHECKPOINT_DB`     | `data/checkpoints.sqlite` | SQLite file for paused/resumable runs (relative to project root) |
 | `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |

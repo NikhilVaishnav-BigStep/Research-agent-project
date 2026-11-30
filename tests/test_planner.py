@@ -291,7 +291,9 @@ def test_config_error_is_not_retried():
 
 def test_replanning_drops_old_sections():
     llm = FakeLLM(plan(6), plan(4, tag="b"))
-    graph = build_research_graph({"planner": make_planner_node(llm)}, checkpointer=InMemorySaver())
+    graph = build_research_graph(
+        {"planner": make_planner_node(llm)}, checkpointer=InMemorySaver(), outline_approval=False
+    )
     config = {"configurable": {"thread_id": "1"}}
     graph.invoke(new_research_state("topic A"), config)
     result = graph.invoke(new_research_state("topic B"), config)
