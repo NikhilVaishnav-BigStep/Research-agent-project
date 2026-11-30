@@ -1,3 +1,7 @@
-langchain
-langgraph
-langsmith
+# Mirrors [project.dependencies] in pyproject.toml (uv.lock holds exact pins).
+langchain>=1.5.2
+langgraph>=1.2.24
+langsmith>=0.16.3
+
+# Dev
+pytest>=9.2.0
