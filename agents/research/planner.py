@@ -63,45 +63,69 @@ def _clean(text: str) -> str:
     return " ".join(text.split())
 
 
+def _section_id(title: str, position: int, taken: set[str]) -> str:
+    """Slug of the title, or `section-{position}` when the slug is empty
+    (`slugify` is ASCII-only, so e.g. Hindi titles have no slug)."""
+    section_id = slugify(title) or f"section-{position}"
+    candidate, n = section_id, 2
+    while candidate in taken:  # a fallback ID may clash with a real "Section N" title
+        candidate, n = f"{section_id}-{n}", n + 1
+    return candidate
+
+
 def build_outline(topic: str, plan: PlannerOutput) -> Outline:
     """Validate and clean the LLM's plan.
 
-    Drops sections with an empty or repeated title (same ID), subtopics that are
-    blank or already used by an earlier section, and sections left without
-    subtopics. Keeps at most MAX_SECTIONS. Raises PlannerError if fewer than
-    MIN_SECTIONS remain.
+    - Drops sections whose title has no letters or digits, or repeats an earlier
+      title (or its slug). Titles in any script are kept; IDs fall back to
+      `section-{n}` when the title has no ASCII slug.
+    - Keeps at most MAX_SUBTOPICS subtopics per section, dropping blanks and
+      subtopics already used by an earlier section; only kept subtopics count
+      as used. Sections left without subtopics are dropped.
+    - With more than MAX_SECTIONS sections, keeps the first MAX_SECTIONS - 1 and
+      the last one, so the closing (outlook / conclusions) section survives.
+    - Raises PlannerError if fewer than MIN_SECTIONS remain.
     """
-    sections: list[OutlineSection] = []
-    seen_ids: set[str] = set()
+    kept: list[tuple[str, str, list[str]]] = []  # (title, description, subtopics)
+    seen_titles: set[str] = set()
+    seen_slugs: set[str] = set()
     seen_subtopics: set[str] = set()
     for planned in plan.sections:
         title = _clean(planned.title)
-        section_id = slugify(title)
-        if not section_id or section_id in seen_ids:
+        title_key, slug = title.casefold(), slugify(title)
+        has_text = any(ch.isalnum() for ch in title)  # any script, so Hindi titles count
+        if not has_text or title_key in seen_titles or (slug and slug in seen_slugs):
             continue
         subtopics: list[str] = []
         for raw in planned.subtopics:
+            if len(subtopics) == MAX_SUBTOPICS:
+                break  # extra subtopics are discarded and must not block later sections
             subtopic = _clean(raw)
-            key = subtopic.lower()
+            key = subtopic.casefold()
             if subtopic and key not in seen_subtopics:
                 seen_subtopics.add(key)
                 subtopics.append(subtopic)
         if not subtopics:
             continue
-        seen_ids.add(section_id)
-        sections.append(
-            OutlineSection(
-                id=section_id,
-                title=title,
-                description=_clean(planned.description),
-                subtopics=subtopics[:MAX_SUBTOPICS],
-            )
-        )
-        if len(sections) == MAX_SECTIONS:
-            break
-    if len(sections) < MIN_SECTIONS:
+        seen_titles.add(title_key)
+        if slug:
+            seen_slugs.add(slug)
+        kept.append((title, _clean(planned.description), subtopics))
+
+    if len(kept) > MAX_SECTIONS:
+        kept = kept[: MAX_SECTIONS - 1] + kept[-1:]
+    if len(kept) < MIN_SECTIONS:
         raise PlannerError(
-            f"outline for {topic!r} has {len(sections)} usable sections; need {MIN_SECTIONS}-{MAX_SECTIONS}"
+            f"outline for {topic!r} has {len(kept)} usable sections; need {MIN_SECTIONS}-{MAX_SECTIONS}"
+        )
+
+    sections: list[OutlineSection] = []
+    taken: set[str] = set()
+    for position, (title, description, subtopics) in enumerate(kept, start=1):
+        section_id = _section_id(title, position, taken)
+        taken.add(section_id)
+        sections.append(
+            OutlineSection(id=section_id, title=title, description=description, subtopics=subtopics)
         )
     return Outline(topic=topic, sections=sections)
 

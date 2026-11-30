@@ -19,7 +19,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from agents.research import stubs
-from agents.research.planner import planner
+from agents.research.planner import PlannerError, planner
 from agents.research.state import ResearchState
 
 # Nodes take the state and may also take LangGraph's RunnableConfig (e.g. to inject an LLM).
@@ -36,10 +36,11 @@ DEFAULT_NODES: dict[str, NodeFn] = {
     "verify": stubs.verify,
 }
 
-# The planner retries on PlannerError (bad LLM output) and transient provider
-# errors; LangGraph's default skips ValueError/RuntimeError (e.g. ConfigError).
+# The planner retries only on PlannerError (unusable LLM output). Provider errors
+# (rate limits, 5xx) are already retried by the provider SDK, and auth/bad-request
+# errors (401/400/404) must fail fast, so the graph does not retry them again.
 DEFAULT_RETRY_POLICIES: dict[str, RetryPolicy] = {
-    "planner": RetryPolicy(max_attempts=3),
+    "planner": RetryPolicy(max_attempts=3, retry_on=PlannerError),
 }
 
 
