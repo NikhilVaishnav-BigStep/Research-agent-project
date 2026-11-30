@@ -10,7 +10,7 @@ A multi-agent research and insights platform: give it a topic and it plans, sear
 | `agents/` | LangGraph agents (research/report agent, analysis agent)              |
 | `tools/`  | Agent tools: web search, page fetching, content extraction            |
 | `kb/`     | Knowledge base: chunking, embeddings, vector store, RAG chatbot       |
-| `api/`    | Backend API                                                           |
+| `api/`    | FastAPI backend: start a research run, poll its status and report     |
 | `ui/`     | User interface                                                        |
 | `eval/`   | Evaluation: test topics, metrics, version comparison                  |
 | `tests/`  | Unit tests                                                            |
@@ -73,6 +73,55 @@ sources = [r.to_source() for r in results]        # -> core.models.Source
 ```
 
 Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, quota, bad key, network error, timeout) or returns nothing, DuckDuckGo (`ddgs`) is used automatically (a failure is logged as a warning, an empty result at info level). Each provider gets at most `SEARCH_TIMEOUT` seconds. `SearchError` is raised only if every provider fails. With no `TAVILY_API_KEY`, search runs on DuckDuckGo alone.
+
+## Run the API
+
+```bash
+uv run uvicorn api.main:app --reload    # serves on http://127.0.0.1:8000
+```
+
+Run it with a **single worker** and keep it on **localhost**. Runs are kept in memory, so they are lost on restart and a second worker would not see them (GET would return 404). There is no authentication yet: anyone who can reach the port can start runs (each one spends LLM and search quota) and read any run, so keep uvicorn's default `127.0.0.1` bind and do not expose it publicly.
+
+Start a run. The request waits while the planner builds the outline, then returns `202 Accepted` with a `Location` header; the rest of the run (search → read → write → verify) continues in the background:
+
+```bash
+curl -i -X POST http://127.0.0.1:8000/research \
+  -H "Content-Type: application/json" \
+  -d '{"topic": "electric two-wheelers India policy"}'
+# 202 Accepted
+# location: /research/<thread_id>
+# {"thread_id": "<thread_id>", "status": "running", "outline": {...}}
+```
+
+Poll the run until `status` is no longer `running`:
+
+```bash
+curl http://127.0.0.1:8000/research/<thread_id>
+# {"thread_id": "...", "status": "completed", "topic": "...", "outline": {...},
+#  "report": {...}, "version": 1, "errors": [], "error": null}
+```
+
+`status` is one of:
+
+| Status      | Meaning                                                            |
+|-------------|--------------------------------------------------------------------|
+| `running`   | Outline is ready; search, reading, writing and verification are in progress. `report` already lists the planned sections, with no claims yet |
+| `completed` | The run finished; `report` holds the report. While search/reader/writer/verify are still stubs, its sections have no claims |
+| `failed`    | The background run raised an error; `error` names the error type (details are in the server log) and `outline` is kept |
+
+The report is checked for citation integrity before it is returned: if a claim cites a source the report does not hold, `report` is `null` and `error` says so (status and outline are still returned; the details are in the server log). `GET /health` returns `{"status": "ok"}`.
+
+At most 8 runs can be planning or running at once (`MAX_ACTIVE_RUNS` in `api/runs.py`); beyond that, POST returns `429`. Finished and failed runs don't count.
+
+Error responses:
+
+| Code  | When                                                                   |
+|-------|------------------------------------------------------------------------|
+| `404` | `GET /research/{thread_id}` with an unknown id                         |
+| `422` | Invalid body: missing or non-string `topic`, a topic that is blank or longer than 500 characters after trimming whitespace, or unknown fields |
+| `429` | 8 runs are already planning or running; try again later               |
+| `502` | The planner returned an unusable outline after its retries (fixed message; details are in the server log) |
+| `503` | A required API key is missing (e.g. `GROQ_API_KEY`); the message names the variable |
 
 ## Contributing
 
