@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from functools import lru_cache
 from typing import Any, Protocol
 
+from langsmith import traceable
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
 from core.config import ConfigError, SearchProviderName, Settings, get_settings
@@ -297,6 +298,7 @@ def _default_search() -> FallbackSearch:
     return get_search_provider()
 
 
+@traceable(run_type="tool", name="search")  # recorded as a tool call in LangSmith (T043 metrics)
 def search(query: str, k: int = 5, *, settings: Settings | None = None) -> list[SearchResult]:
     """Search the web for `query` and return up to `k` results, falling back across providers.
 
