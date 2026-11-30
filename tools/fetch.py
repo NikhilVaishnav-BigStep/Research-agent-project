@@ -17,16 +17,26 @@ private network (SSRF). The check resolves DNS before the request, so it does no
 defend against DNS rebinding; it is meant to stop accidental and casual misuse.
 """
 
+import codecs
 import ipaddress
+import re
 import socket
+import time
 from urllib.parse import urlsplit
 
 import httpx
 
-DEFAULT_TIMEOUT = 10.0
+DEFAULT_TIMEOUT = 10.0  # httpx timeout for each step (connect, each read), not the whole download
+MAX_FETCH_SECONDS = 20.0  # wall-clock limit for one whole download, redirects included
 MAX_BYTES = 2_000_000  # stop downloading after ~2 MB; article text is far smaller
 USER_AGENT = "Mozilla/5.0 (compatible; ResearchPilot/0.1; research assistant)"
 HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
+# <meta charset="x"> or <meta http-equiv="Content-Type" content="text/html; charset=x">
+_META_CHARSET = re.compile(rb"""<meta[^>]*?charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", re.IGNORECASE)
+META_SCAN_BYTES = 4096  # browsers only look for the meta charset near the top too
+# As in browsers (WHATWG Encoding), these labels mean windows-1252, a superset.
+_WINDOWS_1252_ALIASES = frozenset({"ascii", "us-ascii", "iso-8859-1", "iso8859-1", "latin-1", "latin1", "l1"})
 
 
 class FetchError(Exception):
@@ -55,12 +65,55 @@ def _check_request(request: httpx.Request) -> None:
     check_public_url(str(request.url))  # runs for the first request and every redirect
 
 
-def fetch_html(url: str, *, timeout: float = DEFAULT_TIMEOUT, max_bytes: int = MAX_BYTES) -> str:
-    """Download an HTML page (at most `max_bytes`) and return it decoded.
+def _decode_strict(body: bytes, encoding: str, truncated: bool) -> str | None:
+    """`body` decoded with `encoding`, or None if the label is unknown or the bytes
+    do not fit it. A character cut in half by the size cap is dropped, not an error."""
+    label = encoding.strip().lower()
+    label = "windows-1252" if label in _WINDOWS_1252_ALIASES else label
+    try:
+        decoder = codecs.getincrementaldecoder(label)(errors="strict")
+        return decoder.decode(body, final=not truncated)
+    except (LookupError, UnicodeDecodeError):
+        return None
+
+
+def decode_html(body: bytes, header_charset: str | None = None, *, truncated: bool = False) -> str:
+    """Decode an HTML page like a browser would, in order of authority: the charset
+    from the Content-Type header, then a `<meta charset>` near the top, then UTF-8,
+    then a statistical guess (trafilatura / charset_normalizer). Never raises."""
+    candidates = []
+    if header_charset:
+        candidates.append(header_charset)
+    if match := _META_CHARSET.search(body[:META_SCAN_BYTES]):
+        candidates.append(match.group(1).decode("ascii"))
+    candidates.append("utf-8")
+    for encoding in candidates:
+        text = _decode_strict(body, encoding, truncated)
+        if text is not None:
+            return text
+    from trafilatura.utils import decode_file  # lazy: trafilatura is slow to import
+
+    return decode_file(bytes(body))
+
+
+def fetch_html(
+    url: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    max_seconds: float = MAX_FETCH_SECONDS,
+    max_bytes: int = MAX_BYTES,
+) -> str:
+    """Download an HTML page (at most `max_bytes`) and return it decoded (`decode_html`).
+
+    `timeout` bounds each network step; `max_seconds` bounds the whole download
+    (checked as each chunk arrives, so the worst case is about `max_seconds + timeout`),
+    so a server that trickles bytes cannot hold a reader thread for long.
 
     Raises:
-        FetchError: Non-public or non-http URL, network/HTTP error, or non-HTML content.
+        FetchError: Non-public or non-http URL, network/HTTP error, non-HTML content,
+            or the download took longer than `max_seconds`.
     """
+    deadline = time.monotonic() + max_seconds
     try:
         with httpx.Client(
             timeout=timeout,
@@ -73,12 +126,18 @@ def fetch_html(url: str, *, timeout: float = DEFAULT_TIMEOUT, max_bytes: int = M
             if content_type and content_type not in HTML_TYPES:
                 raise FetchError(f"unsupported content type {content_type!r}")
             body = bytearray()
-            for chunk in response.iter_bytes():
+            truncated = False
+            for chunk in response.iter_bytes():  # decompressed (gzip/br), not yet decoded to text
+                if time.monotonic() > deadline:
+                    raise FetchError(f"download took longer than {max_seconds:g}s")
                 body.extend(chunk)
                 if len(body) >= max_bytes:
+                    truncated = True
                     del body[max_bytes:]
                     break
-            return body.decode(response.encoding or "utf-8", errors="replace")
+            # charset_encoding is None when the header names no charset (unlike
+            # response.encoding, which then silently falls back to UTF-8).
+            return decode_html(bytes(body), response.charset_encoding, truncated=truncated)
     except httpx.HTTPError as exc:
         raise FetchError(f"{type(exc).__name__}: {exc}") from exc
 
@@ -105,4 +164,4 @@ def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
     return text
 
 
-__all__ = ["FetchError", "check_public_url", "extract_text", "fetch_html", "read_page"]
+__all__ = ["FetchError", "check_public_url", "decode_html", "extract_text", "fetch_html", "read_page"]

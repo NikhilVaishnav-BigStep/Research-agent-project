@@ -12,6 +12,9 @@ source ID from the start, which is what the writer cites.
   non-HTML, no readable text, non-public host) is logged to `errors` and keeps
   empty `content`; the writer must not use it for claims. Running the node again
   retries only sources that still have no content.
+* `errors` is an append-only log, so a page that fails and later succeeds keeps
+  its old error entry. Whether a source is usable is decided by `Source.content`
+  (non-empty = read), never by `errors`.
 * Sources not listed under any section are ignored, and sources that already
   have content are never fetched again.
 """

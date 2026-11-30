@@ -19,9 +19,17 @@ only cite text it actually holds.
 
 ### `tools/fetch.py` (new)
 
-* `fetch_html(url)`: httpx GET with a timeout, redirects followed, a browser-like
+* `fetch_html(url)`: httpx GET with a per-step timeout (`DEFAULT_TIMEOUT`, 10 s), a
+  total download deadline (`MAX_FETCH_SECONDS`, 20 s, checked per chunk so a
+  trickling server cannot hold a reader thread), redirects followed, a browser-like
   User-Agent, the body capped at `MAX_BYTES` (2 MB), and HTML content types only
   (PDFs etc. are rejected for now).
+* `decode_html(body, header_charset)`: decodes like a browser, trying in order the
+  header charset, a `<meta charset>` in the first 4 KB, strict UTF-8, then
+  trafilatura's statistical guess. `iso-8859-1`/`ascii` labels are read as
+  windows-1252 (WHATWG), and a multibyte character cut by the size cap is dropped
+  rather than becoming `�`. (Review on PR #12: httpx's `response.encoding` falls
+  back to UTF-8 when only the HTML declares the charset.)
 * `extract_text(html, url)`: `trafilatura.extract` (main text, tables kept,
   comments and boilerplate dropped, precision favoured).
 * `read_page(url)` = fetch + extract; raises `FetchError` when there is no text.
@@ -45,6 +53,8 @@ only cite text it actually holds.
 * Failed reads are logged to `errors` (`[S3] HTTPStatusError: 403 ...`) and keep
   empty content, so a re-run retries only those. Sources that already have
   content are never fetched again, so HITL re-search + re-read only fetches new pages.
+* `errors` is a log: a page that fails and later succeeds keeps its old entry.
+  Usability is decided by `Source.content`, never by `errors` (note for T010).
 * `read_fn` is injectable (`make_reader_node(read_fn=...)`) for tests and alternatives.
 
 ### Wiring
@@ -57,7 +67,9 @@ only cite text it actually holds.
 
 ## Tests
 
-* `tests/test_fetch.py`: URL safety (scheme, no host, private, loopback,
+* `tests/test_fetch.py`: windows-1252 pages declared only via `<meta>` (three forms),
+  header-over-meta precedence, latin-1 → windows-1252, undeclared non-UTF-8 detection,
+  cut multibyte character, gzip, total deadline with a fake clock, URL safety (scheme, no host, private, loopback,
   link-local, unresolvable), redirect to a private host blocked, HTTP and network
   errors, non-HTML rejected, size cap, boilerplate removed by extraction,
   empty page. Uses `httpx.MockTransport` and fake DNS.
