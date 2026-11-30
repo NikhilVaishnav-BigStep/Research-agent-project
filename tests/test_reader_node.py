@@ -218,9 +218,11 @@ def test_graph_search_then_read_attaches_text_to_source_ids():
     config = {"configurable": {"thread_id": "t"}}
     result = graph.invoke(new_research_state(TOPIC), config)
 
-    assert result["section_sources"]["market"].source_ids == ["S1", "S2"]
+    # One URL per query, so search adds a third ("... Market overview") to reach 3 sources (T008).
+    assert result["section_sources"]["market"].source_ids == ["S1", "S2", "S3"]
     assert result["sources"]["S1"].content == "Text of https://market.com/a."
     assert result["sources"]["S2"].content == "Text of https://sales.com/a."
+    assert result["sources"]["S3"].content == "Text of https://overview.com/a."
     assert result["errors"] == []
     saved = graph.get_state(config).values
     assert saved["sources"]["S2"].content == "Text of https://sales.com/a."
