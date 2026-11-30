@@ -45,6 +45,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
+| `APP_VERSION`       | `v1`                      | Version tag added to every traced run        |
 
 ## Using the LLM
 

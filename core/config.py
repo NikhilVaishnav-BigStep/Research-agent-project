@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     langsmith_tracing: bool = False
     langsmith_api_key: SecretStr | None = None
     langsmith_project: str = "research-pilot"
+    # System version tagged on every run, so runs can be compared in LangSmith (e.g. v1 vs v2).
+    app_version: str = "v1"
 
     @field_validator("search_providers", mode="before")
     @classmethod
