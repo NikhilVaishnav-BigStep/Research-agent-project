@@ -102,7 +102,7 @@ This is the single artifact tying ticket → spec → approval → code → QA e
 - **Gates are the only stops.** Between gates, do not ask for confirmation — act. At a gate, do not proceed without the explicit answer.
 - **Non-idle:** never block a turn on a fixed sleep waiting for a build, CI run, or canary window. Run long steps as background tasks and poll, so the run stays live and interruptible.
 - **A stage's own stop wins.** If `/bstack:spec`, `/bstack:plan`, `/bstack:implement`, `/bstack:review`, or `/bstack:deploy` halts for its own reason, surface it and wait — never suppress or auto-retry more than once.
-- **Commit-safety invariant holds** (command-conventions): no commit / push / PR / production deploy without an explicit in-session confirmation — Stage 7's PR and Gate G3 are those confirmations.
+- **Commit-safety invariant holds** (command-conventions): no commit / push / PR / production deploy without an explicit in-session confirmation — Stage 7's PR and Gate G3 are those confirmations. In this repo, CLAUDE.md overrides further: Stage 7 stops after the approved commit and PR-body draft; the user pushes and opens the PR.
 - **Contract before code** — Stage 1 (spec) cannot be skipped; Stage 5 cannot start before it.
 - **No mockup, no UI code** — for a frontend surface, Gate G2 must pass before Stage 5 runs.
 - **QA covers the full matrix** — every acceptance-criteria row gets a positive AND a negative scenario, including the IDOR-negative; a happy-path-only QA is a fail, not a pass.

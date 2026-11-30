@@ -37,3 +37,4 @@ coverage/
 htmlcov/
 .claude/state/
 docs/solutions/hook-events.jsonl
+.claude/context/

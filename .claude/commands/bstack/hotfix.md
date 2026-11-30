@@ -31,7 +31,7 @@ model: opus
 6. **Test the fix** — unit test for the regression. Re-run the failing path locally.
 7. **Safety check** — does the fix introduce any auth, data-loss, or migration risk? Confirm not.
 8. **Self-review** — `/bstack:review --scope=this-branch`, limited for speed to the always-on lenses (security, boundary/architecture, pattern) plus the migration validator if migrations are touched — skip the optional lenses.
-9. **PR** — title: `hotfix: <one-line>`. Body: incident link, root cause, fix, test plan, rollback plan, blast radius.
+9. **PR** — draft title `hotfix: <one-line>` and a body (incident link, root cause, fix, test plan, rollback plan, blast radius) using `.github/pull_request_template.md`. Commit only after explicit user approval; never push or open the PR. The user does that (see CLAUDE.md git rules).
 10. **Notify** — Slack update with PR link.
 11. **Monitor** — after merge + deploy, watch Datadog for 30 minutes. Document in the incident ticket.
 12. **Compound** — `/bstack:compound` once stable.

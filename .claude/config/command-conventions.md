@@ -45,6 +45,8 @@
 
 **Never commit, push, or open a PR until the user has explicitly approved it in this session.**
 
+> **ResearchPilot override (CLAUDE.md):** pushing and opening PRs are never done by Claude, even with approval. Commits need explicit approval and carry no Claude co-author trailer. `settings.json` denies `git push` and `gh pr create`/`merge`.
+
 - Invoking a command does NOT authorize a commit.
 - Before any `git commit` / `git push` / `gh pr create`: show the file list + commit message + target branch and take one explicit confirmation.
 - Never sweep unrelated uncommitted changes — surface them and let the user decide.
