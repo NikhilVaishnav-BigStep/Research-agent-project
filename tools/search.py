@@ -71,9 +71,9 @@ class SearchResult(BaseModel):
     snippet: str = ""
     provider: str = Field(default="", description="Which search provider returned this result.")
 
-    def to_source(self) -> Source:
-        """Convert to the shared `Source` model (its ID is derived from the URL)."""
-        return Source(url=self.url, title=self.title, snippet=self.snippet)
+    def to_source(self, source_id: str = "") -> Source:
+        """Convert to the shared `Source` model. Without `source_id` the ID is derived from the URL."""
+        return Source(id=source_id, url=self.url, title=self.title, snippet=self.snippet)
 
 
 class SearchProvider(Protocol):

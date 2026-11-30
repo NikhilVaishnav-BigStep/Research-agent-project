@@ -11,6 +11,9 @@ Design:
   reducer merges them in, so one section can be updated without touching the
   others (the basis for HITL section-level edits). A `None` value removes an ID.
 * `outline` is the plan the user approves; its section IDs match the keys of `sections`.
+* `section_sources` maps a section ID to the queries the search node ran for it and
+  the IDs of the sources it found (`S1`, `S2`, ...; see agents/research/search.py).
+  Merged by ID like `sections`, so one section can be re-searched on its own.
 * `feedback` and `errors` are append-only logs: nodes return only new entries.
 * `version` counts report content changes (section text, claims, sources). It uses
   the `add_version` reducer: a node returns the *increment* (normally `1`), never
@@ -25,7 +28,8 @@ holds; LangGraph warns about (and will soon block) loading unlisted types.
 When `sections` is replaced vs merged:
 
 * **Planning replaces.** The planner produces a whole new outline, so it returns
-  `sections=Overwrite(outline.to_sections())`. Otherwise sections from an older
+  `sections=Overwrite(outline.to_sections())` (and `section_sources=Overwrite({})`
+  so search results of dropped sections go too). Otherwise sections from an older
   plan would survive a replan. It runs at the start of a run (and when the user
   edits the outline before approving it), before any section has content, so
   nothing is wiped. Replanning a report that already has written sections is a
@@ -91,6 +95,13 @@ class Outline(_Model):
         return {s.id: s.to_section() for s in self.sections}
 
 
+class SectionSources(_Model):
+    """What the search node found for one section."""
+
+    queries: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list, description="Keys of `ResearchState.sources`.")
+
+
 class Feedback(_Model):
     """A user change request. `section_id=None` means it applies to the whole report."""
 
@@ -133,6 +144,7 @@ class ResearchState(TypedDict):
     outline: Outline | None
     sections: Annotated[dict[str, Section], merge_by_id]
     sources: Annotated[dict[str, Source], merge_by_id]
+    section_sources: Annotated[dict[str, SectionSources], merge_by_id]
     feedback: Annotated[list[Feedback], append_items]
     version: Annotated[int, add_version]
     errors: Annotated[list[ErrorRecord], append_items]
@@ -149,6 +161,7 @@ CHECKPOINT_TYPES: tuple[tuple[str, str], ...] = (
     (__name__, "Feedback"),
     (__name__, "Outline"),
     (__name__, "OutlineSection"),
+    (__name__, "SectionSources"),
 )
 
 
@@ -164,5 +177,12 @@ def new_research_state(topic: str) -> ResearchState:
     if not topic:
         raise ValueError("topic must not be empty")
     return ResearchState(
-        topic=topic, outline=None, sections={}, sources={}, feedback=[], version=0, errors=[]
+        topic=topic,
+        outline=None,
+        sections={},
+        sources={},
+        section_sources={},
+        feedback=[],
+        version=0,
+        errors=[],
     )

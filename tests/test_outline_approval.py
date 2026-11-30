@@ -115,6 +115,17 @@ def test_edited_outline_is_used_for_rest_of_run():
     assert result["sections"]["market-size"].description == "Sales and share."
 
 
+def test_edited_outline_is_searched_section_by_section():
+    """The real search node (offline in tests) searches exactly the edited sections."""
+    graph = make_graph()
+    start_research(graph, "EVs", "t1")
+    result = submit_outline_decision(
+        graph, "t1", sections=[{"title": "Background", "subtopics": ["early EVs"]}, {"title": "Charging"}]
+    )
+    assert list(result["section_sources"]) == ["background", "charging"]
+    assert result["section_sources"]["background"].queries == ["EVs Background", "early EVs"]
+
+
 def test_rename_can_keep_section_id():
     graph = make_graph()
     start_research(graph, "EVs", "t1")
