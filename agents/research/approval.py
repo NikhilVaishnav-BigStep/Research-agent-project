@@ -89,7 +89,11 @@ def approve_outline(state: ResearchState) -> dict[str, Any]:
         return {}
     # Editing the outline is still planning (see state.py): replace the sections so
     # removed or renamed ones don't survive. No section has content yet.
-    return {"outline": edited, "sections": Overwrite(edited.to_sections())}
+    return {
+        "outline": edited,
+        "sections": Overwrite(edited.to_sections()),
+        "section_sources": Overwrite({}),
+    }
 
 
 def thread_config(thread_id: str) -> dict[str, Any]:

@@ -224,7 +224,8 @@ def test_missing_api_key_fails_clearly():
 
 def test_node_writes_outline_and_planned_sections():
     update = make_planner_node(FakeLLM(plan(4)))(new_research_state("EVs"))
-    assert set(update) == {"outline", "sections"}
+    assert set(update) == {"outline", "sections", "section_sources"}
+    assert isinstance(update["section_sources"], Overwrite) and update["section_sources"].value == {}
     assert isinstance(update["sections"], Overwrite)
     sections = update["sections"].value
     assert list(sections) == [s.id for s in update["outline"].sections]

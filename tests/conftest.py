@@ -4,7 +4,15 @@ import pytest
 from langsmith.utils import get_env_var
 
 from core import config
+from agents.research import search as search_node
 from tools import search
+
+
+@pytest.fixture(autouse=True)
+def offline_search_node(monkeypatch):
+    """The research graph's default search node must never hit the network in tests:
+    its web search returns no results unless a test passes its own `search_fn`."""
+    monkeypatch.setattr(search_node, "_web_search", lambda query, k: [])
 
 
 @pytest.fixture(autouse=True)

@@ -159,8 +159,12 @@ def make_planner_node(llm: BaseChatModel | None = None):
 
     def planner(state: ResearchState) -> dict[str, Any]:
         outline = generate_outline(state["topic"], llm)
-        # Overwrite so re-planning leaves no sections from an older outline.
-        return {"outline": outline, "sections": Overwrite(outline.to_sections())}
+        # Overwrite so re-planning leaves no sections (or search results) from an older outline.
+        return {
+            "outline": outline,
+            "sections": Overwrite(outline.to_sections()),
+            "section_sources": Overwrite({}),
+        }
 
     return planner
 
