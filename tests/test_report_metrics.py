@@ -7,6 +7,7 @@ from langchain_core.runnables import RunnableLambda
 from core.config import PROJECT_ROOT
 from core.models import Claim, Report, Section, Source
 from eval.report_metrics import (
+    DOMAIN_SHARE_LIMIT,
     AspectVerdict,
     CoverageJudgement,
     ReportMetricsError,
@@ -96,6 +97,21 @@ def test_coverage_missing_verdict_raises():
         coverage(make_report(), ASPECTS, FakeJudge(CoverageJudgement=verdicts(True, True)))
 
 
+def test_coverage_duplicate_verdict_raises():
+    judgement = verdicts(True, True, True)
+    judgement.verdicts.append(AspectVerdict(aspect_number=2, covered=False, reason="again"))
+    with pytest.raises(ReportMetricsError, match=r"more than one verdict for aspect\(s\) \[2\]"):
+        coverage(make_report(), ASPECTS, FakeJudge(CoverageJudgement=judgement))
+
+
+@pytest.mark.parametrize("number", [0, 4, -1])
+def test_coverage_unknown_aspect_number_raises(number):
+    judgement = verdicts(True, True, True)
+    judgement.verdicts.append(AspectVerdict(aspect_number=number, covered=True, reason="made up"))
+    with pytest.raises(ReportMetricsError, match=rf"unknown aspect number\(s\) \[{number}\]"):
+        coverage(make_report(), ASPECTS, FakeJudge(CoverageJudgement=judgement))
+
+
 @pytest.mark.parametrize("bad", [None, OutputParserException("bad json"), {"verdicts": "nope"}])
 def test_coverage_bad_judge_output_raises(bad):
     with pytest.raises(ReportMetricsError):
@@ -122,6 +138,7 @@ def test_diversity_all_different_domains_is_1():
     assert d.score == 1.0
     assert (d.cited_sources, d.unique_domains) == (3, 3)
     assert d.top_domain_share == pytest.approx(1 / 3, abs=1e-4)
+    assert d.over_concentrated is False
 
 
 def test_diversity_single_domain_is_0():
@@ -129,12 +146,25 @@ def test_diversity_single_domain_is_0():
     assert d.score == 0.0
     assert d.unique_domains == 1 and d.top_domain == "a.com" and d.top_domain_share == 1.0
     assert d.domains == {"a.com": 3}
+    assert d.over_concentrated is True
 
 
 def test_diversity_skewed_is_between():
     d = source_diversity(make_report(("https://a.com/1", "https://a.com/2", "https://b.com/3", "https://a.com/4")))
     assert 0 < d.score < 1
     assert d.top_domain == "a.com" and d.top_domain_share == 0.75
+    assert d.over_concentrated is True
+
+
+def test_diversity_flags_only_above_40_percent():
+    assert DOMAIN_SHARE_LIMIT == 0.4
+    at_limit = ("https://a.com/1", "https://a.com/2", "https://b.com/3", "https://c.com/4", "https://d.com/5")
+    d = source_diversity(make_report(at_limit))  # a.com = 2/5 = 40%: not more than the limit
+    assert d.top_domain_share == 0.4 and d.over_concentrated is False
+
+    above = (*at_limit[:4], "https://a.com/5")  # a.com = 3/5 = 60%
+    d = source_diversity(make_report(above))
+    assert d.top_domain_share == 0.6 and d.over_concentrated is True
 
 
 def test_diversity_ignores_uncited_sources():
@@ -148,6 +178,7 @@ def test_diversity_ignores_uncited_sources():
 def test_diversity_fewer_than_two_sources_is_0(urls):
     d = source_diversity(make_report(urls))
     assert d.score == 0.0 and d.cited_sources == len(urls)
+    assert d.over_concentrated is (len(urls) == 1)  # a single source is 100% one domain
 
 
 # --- structure ---------------------------------------------------------------------

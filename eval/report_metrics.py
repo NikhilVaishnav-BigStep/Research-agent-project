@@ -11,7 +11,8 @@
   report covers it; score = covered / total (0-1).
 - Source diversity: computed, no LLM. Looks at the domains of the cited sources; score
   is their normalized Shannon entropy (0 = all from one site, 1 = every source from a
-  different site).
+  different site). Reports where one domain supplies more than DOMAIN_SHARE_LIMIT (40%)
+  of the cited sources are flagged `over_concentrated`.
 - Structure & readability: an LLM judge scores clarity, organization and flow 1-5
   against the rubric in `prompts/structure_judge.md`; overall = their mean.
 
@@ -34,6 +35,8 @@ from core.config import PROJECT_ROOT
 from core.models import Report
 
 PROMPTS_DIR = PROJECT_ROOT / "prompts"
+
+DOMAIN_SHARE_LIMIT = 0.4  # flag reports where one domain supplies more than this share of cited sources
 
 
 class ReportMetricsError(Exception):
@@ -88,6 +91,9 @@ class DiversityScore(BaseModel):
     unique_domains: int
     top_domain: str | None = None
     top_domain_share: float = Field(default=0.0, description="Share of cited sources from the top domain, 0-1.")
+    over_concentrated: bool = Field(
+        default=False, description=f"True if one domain supplies more than {DOMAIN_SHARE_LIMIT:.0%} of cited sources."
+    )
     domains: dict[str, int] = Field(default_factory=dict, description="Cited sources per domain.")
 
 
@@ -147,7 +153,8 @@ def coverage(report: Report, expected_aspects: Sequence[str], llm: BaseChatModel
 
     Raises:
         ValueError: No expected aspects given.
-        ReportMetricsError: The judge's verdicts are malformed or miss an aspect.
+        ReportMetricsError: The judge's verdicts are malformed, or miss, repeat or invent
+            an aspect number.
     """
     aspects = [a.strip() for a in expected_aspects if a and a.strip()]
     if not aspects:
@@ -157,6 +164,13 @@ def coverage(report: Report, expected_aspects: Sequence[str], llm: BaseChatModel
     content = f"<report>\n{render_report(report)}\n</report>\n\n<aspects>\n{numbered}\n</aspects>"
     judgement = _judge(llm, CoverageJudgement, "coverage_judge", content, config)
 
+    numbers = [v.aspect_number for v in judgement.verdicts]
+    duplicates = sorted({n for n in numbers if numbers.count(n) > 1})
+    if duplicates:
+        raise ReportMetricsError(f"coverage_judge: more than one verdict for aspect(s) {duplicates}")
+    unknown = sorted(n for n in numbers if not 1 <= n <= len(aspects))
+    if unknown:
+        raise ReportMetricsError(f"coverage_judge: verdicts for unknown aspect number(s) {unknown}")
     by_number = {v.aspect_number: v for v in judgement.verdicts}
     missing = [i for i in range(1, len(aspects) + 1) if i not in by_number]
     if missing:
@@ -176,6 +190,7 @@ def source_diversity(report: Report) -> DiversityScore:
     Score is the Shannon entropy of the domain distribution divided by its maximum
     (log of the number of cited sources): 1 when every source is from a different
     domain, 0 when they all come from one (or there are fewer than two sources).
+    `over_concentrated` is set when the top domain's share exceeds DOMAIN_SHARE_LIMIT.
     """
     domains = Counter(source.domain for source in report.references())
     n = sum(domains.values())
@@ -191,6 +206,7 @@ def source_diversity(report: Report) -> DiversityScore:
         unique_domains=len(domains),
         top_domain=top_domain,
         top_domain_share=round(top_count / n, 4),
+        over_concentrated=top_count / n > DOMAIN_SHARE_LIMIT,
         domains=dict(domains.most_common()),
     )
 
