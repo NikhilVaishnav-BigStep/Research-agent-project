@@ -6,8 +6,9 @@
     graph = build_research_graph()
     result = graph.invoke(new_research_state("EVs in India"))
 
-Every node defaults to a stub from agents/research/stubs.py. Pass `nodes=` to use
-real implementations (`{"planner": my_planner}`); later tickets change the defaults.
+The planner is real (T007); the other nodes are still stubs from
+agents/research/stubs.py until their tickets land. Pass `nodes=` to override any
+node, e.g. `{"planner": stubs.planner}` to run without an LLM.
 """
 
 from collections.abc import Callable, Mapping
@@ -18,6 +19,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from agents.research import stubs
+from agents.research.planner import planner
 from agents.research.state import ResearchState
 
 # Nodes take the state and may also take LangGraph's RunnableConfig (e.g. to inject an LLM).
@@ -27,11 +29,17 @@ NodeFn = Callable[..., dict[str, Any]]
 NODE_ORDER: tuple[str, ...] = ("planner", "search", "reader", "writer", "verify")
 
 DEFAULT_NODES: dict[str, NodeFn] = {
-    "planner": stubs.planner,
+    "planner": planner,
     "search": stubs.search,
     "reader": stubs.reader,
     "writer": stubs.writer,
     "verify": stubs.verify,
+}
+
+# The planner retries on PlannerError (bad LLM output) and transient provider
+# errors; LangGraph's default skips ValueError/RuntimeError (e.g. ConfigError).
+DEFAULT_RETRY_POLICIES: dict[str, RetryPolicy] = {
+    "planner": RetryPolicy(max_attempts=3),
 }
 
 
@@ -52,7 +60,7 @@ def build_research_graph(
 
     Args:
         nodes: Overrides for any of NODE_ORDER; the rest use DEFAULT_NODES.
-        retry_policies: Optional per-node LangGraph retry policies.
+        retry_policies: Per-node LangGraph retry policies, merged over DEFAULT_RETRY_POLICIES.
         checkpointer: LangGraph checkpointer (needed later for interrupts / HITL).
 
     Raises:
@@ -63,6 +71,7 @@ def build_research_graph(
     _check_node_names("nodes", overrides)
     _check_node_names("retry_policies", retry_policies)
     resolved = {**DEFAULT_NODES, **overrides}
+    retry_policies = {**DEFAULT_RETRY_POLICIES, **retry_policies}
 
     builder = StateGraph(ResearchState)
     for name in NODE_ORDER:

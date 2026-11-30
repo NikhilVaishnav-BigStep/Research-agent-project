@@ -6,6 +6,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
+from agents.research import stubs
 from agents.research.graph import NODE_ORDER, build_research_graph
 from agents.research.state import (
     ErrorRecord,
@@ -19,6 +20,9 @@ from agents.research.state import (
 from core.models import Claim, Section, SectionStatus, Source
 
 
+NO_LLM = {"planner": stubs.planner}  # the default planner calls a real LLM
+
+
 def two_section_planner(state):
     outline = Outline(
         topic=state["topic"],
@@ -28,7 +32,7 @@ def two_section_planner(state):
 
 
 def test_graph_compiles_and_runs_end_to_end_with_stubs():
-    result = build_research_graph().invoke(new_research_state("EVs in India"))
+    result = build_research_graph(NO_LLM).invoke(new_research_state("EVs in India"))
 
     assert result["outline"].topic == "EVs in India"
     assert list(result["sections"]) == ["overview"]
@@ -71,7 +75,7 @@ def test_retry_policy_is_applied_to_its_node():
         return {}
 
     build_research_graph(
-        {"search": flaky_search},
+        {**NO_LLM, "search": flaky_search},
         retry_policies={"search": RetryPolicy(max_attempts=2, initial_interval=0, jitter=False)},
     ).invoke(new_research_state("t"))
     assert len(calls) == 2
@@ -84,7 +88,7 @@ def test_nodes_may_take_a_config_argument():
         seen.append(config["configurable"]["thread_id"])
         return {}
 
-    graph = build_research_graph({"search": search}, checkpointer=InMemorySaver())
+    graph = build_research_graph({**NO_LLM, "search": search}, checkpointer=InMemorySaver())
     graph.invoke(new_research_state("t"), {"configurable": {"thread_id": "abc"}})
     assert seen == ["abc"]
 
@@ -111,7 +115,9 @@ def test_replanning_replaces_old_sections():
     graph.invoke(new_research_state("EVs"), config)
 
     # The stub planner writes sections with Overwrite: no stale sections survive.
-    replanned = build_research_graph(checkpointer=graph.checkpointer).invoke(new_research_state("EVs"), config)
+    replanned = build_research_graph(NO_LLM, checkpointer=graph.checkpointer).invoke(
+        new_research_state("EVs"), config
+    )
     assert list(replanned["sections"]) == ["overview"]
 
 
@@ -182,7 +188,7 @@ def test_checkpointed_run_with_sources_round_trips():
         return {"sources": {source.id: source}}
 
     checkpointer = InMemorySaver(serde=checkpoint_serde())
-    graph = build_research_graph({"search": search}, checkpointer=checkpointer)
+    graph = build_research_graph({**NO_LLM, "search": search}, checkpointer=checkpointer)
     config = {"configurable": {"thread_id": "t1"}}
     graph.invoke(new_research_state("EVs"), config)
     saved = graph.get_state(config).values
@@ -215,7 +221,7 @@ def test_logs_accumulate_across_nodes():
             "feedback": [Feedback(instruction="add policy")],
         }
 
-    result = build_research_graph({"search": search, "reader": reader}).invoke(new_research_state("t"))
+    result = build_research_graph({**NO_LLM, "search": search, "reader": reader}).invoke(new_research_state("t"))
     assert [e.node for e in result["errors"]] == ["search", "reader"]
     assert [f.instruction for f in result["feedback"]] == ["add policy"]
 
