@@ -45,6 +45,9 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
 | `TAVILY_API_KEY`    | –                         | Tavily key; Tavily is skipped when empty     |
 | `CHECKPOINT_DB`     | `data/checkpoints.sqlite` | SQLite file for paused/resumable runs (relative to project root) |
+| `CACHE_ENABLED`     | `true`                    | Cache search results and fetched pages on disk |
+| `CACHE_DB`          | `data/cache.sqlite`       | SQLite file for the cache (relative to project root) |
+| `CACHE_TTL_HOURS`   | `168`                     | Cached entries older than this are fetched again |
 | `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
@@ -79,6 +82,18 @@ sources = [r.to_source() for r in results]        # -> core.models.Source
 Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, quota, bad key, network error, timeout) or returns nothing, DuckDuckGo (`ddgs`) is used automatically (a failure is logged as a warning, an empty result at info level). Each provider gets at most `SEARCH_TIMEOUT` seconds. `SearchError` is raised only if every provider fails. With no `TAVILY_API_KEY`, search runs on DuckDuckGo alone.
 
 A provider that answers `429` is retried first: up to `SEARCH_MAX_RETRIES` times (default 2), waiting about 1 s, then 2 s, 4 s... (at most 8 s, with jitter) before falling back. A provider that asks for a longer wait (`Retry-After` over 8 s) is not retried: the chain falls back at once. Other failures fall back at once. The backoff helpers live in `core/retry.py`.
+
+### Disk cache
+
+Search results and fetched page text are cached in `data/cache.sqlite` (`CACHE_DB`), so re-running a topic during development or evaluation spends no search quota and downloads nothing again until entries are older than `CACHE_TTL_HOURS` (7 days). Only full answers from the first search provider and readable pages are cached; short, empty, failed and fallback answers are retried. References show when each page was actually downloaded. Turn it off with `CACHE_ENABLED=false`, or manage it from the command line:
+
+```bash
+uv run python -m tools.cache stats                       # entries per namespace
+uv run python -m tools.cache clear                       # empty it (or --namespace search|page)
+uv run python -m tools.cache prune                       # delete expired entries
+```
+
+Clear the `search` namespace when you want fresh results for a query before the TTL runs out.
 
 ## Run the API
 
