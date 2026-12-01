@@ -107,6 +107,26 @@ class SentenceTransformerEmbeddings(Embeddings):
         return f"SentenceTransformerEmbeddings(model_name={self.model_name!r})"
 
 
+def embeddings_id(embeddings: Embeddings) -> str:
+    """A name for the vector space `embeddings` produces, e.g. "huggingface:BAAI/bge-small-en-v1.5".
+
+    The vector store records it with every collection, so a collection built with one
+    model is never searched with another (T033). Our providers give `<provider>:<model>`;
+    any other `Embeddings` gives its class path, plus `:<model>` when it has a
+    `model_name` or `model` attribute. (Models of the same name with a different vector
+    size are told apart by the vector store's dimension check.)
+    """
+    if isinstance(embeddings, SentenceTransformerEmbeddings):
+        return f"huggingface:{embeddings.model_name}"
+    cls = type(embeddings)
+    model = getattr(embeddings, "model_name", None) or getattr(embeddings, "model", None)
+    model = model if isinstance(model, str) else ""
+    if cls.__module__.startswith("langchain_google_genai") and model:
+        return f"gemini:{model.removeprefix('models/')}"
+    name = f"{cls.__module__}.{cls.__qualname__}"
+    return f"{name}:{model}" if model else name
+
+
 def _build_huggingface(model: str, settings: Settings) -> Embeddings:
     return SentenceTransformerEmbeddings(model, query_instruction=query_instruction_for(model))
 
@@ -153,6 +173,7 @@ def get_embeddings(
 __all__ = [
     "BGE_QUERY_INSTRUCTION",
     "SentenceTransformerEmbeddings",
+    "embeddings_id",
     "get_embeddings",
     "query_instruction_for",
 ]
