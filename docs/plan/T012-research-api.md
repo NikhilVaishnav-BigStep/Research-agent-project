@@ -1,5 +1,7 @@
 # Plan: Research API (FastAPI skeleton, POST /research, GET /research/{id})
 
+> **Updated after PR #15 review:** the design now runs on T017's outline approval. See "PR #15 review changes" at the end; it supersedes D3's pause mechanism, D4's in-memory storage and the `interrupt_after` task below.
+
 Ticket: **T012**. Branch: `feat/T012-research-api`.
 
 ## R — Role
@@ -196,3 +198,16 @@ Not applicable to this plan: DDD imports (Python repo), migrations/locking (no D
 | S5 | `start()` reuses `run_research()`; registry entries are a `_Run` dataclass; dead branch and unused `app.state.runs` removed; README/CLAUDE.md drift fixed | Pattern + simplicity review |
 
 Follow-ups (new tickets): run eviction (TTL) + `delete_thread` for failed starts (§9.2); T017 `awaiting_approval` status + compare-and-set before resume; tag the topic as `<topic>…</topic>` in the planner prompt (§8.1); `TrustedHostMiddleware` against DNS rebinding; document `--timeout-graceful-shutdown`; `LLM_TIMEOUT` in `get_llm`.
+
+## PR #15 review changes (requested by Tanishq, rebased on main after T017)
+
+| # | Review point | Change |
+|---|---|---|
+| 1 | Done-when not met: POST resumed the run immediately, so it never waited for outline approval | POST now returns `awaiting_approval` and nothing runs until `POST /research/{thread_id}/outline` (`OutlineDecision`: approve or edit). That endpoint claims the run (409 if it isn't waiting or is already running) and resumes it as a background task |
+| 2 | Duplicated T017 (`interrupt_after`, `invoke(None)`, `InMemorySaver`) | Dropped the `interrupt_after` graph option. The graph is built with `outline_approval=True` on `get_checkpointer()` (SQLite, `CHECKPOINT_DB`) and driven with `start_research` / `submit_outline_decision`. Those two gained an optional `config=` so both phases keep their LangSmith tags |
+| 3a | Provider errors returned a bare 500 | SDK/network failures while starting a run (exception from `groq`, `google`, `httpx`, `openai`, `anthropic`, `requests`, or any `OSError`) map to 502 with a fixed message; real bugs stay 500 |
+| 3b | `_runs` never evicted | Removed the per-run registry. Status is derived from the checkpoint (interrupt → `awaiting_approval`, nothing left → `completed`, failed task or stopped mid-run → `failed`); the only in-process state is the set of executing thread_ids, which shrinks as runs finish. Checkpoints live in the SQLite file by T017's design |
+
+Effects on earlier decisions: D4 (in-memory) is replaced by T017's SQLite checkpointer, so paused runs survive a restart; a run executing when the server stops shows `failed`. The `MAX_ACTIVE_RUNS` cap now counts executing runs only (paused runs hold no thread). The checkpointer is opened in the app lifespan, so importing `api.main` reads no settings.
+
+Still follow-ups: pruning old checkpoints from the SQLite file; tagging the topic in the planner prompt (§8.1); a Host-header check; `--timeout-graceful-shutdown` docs; `LLM_TIMEOUT`.

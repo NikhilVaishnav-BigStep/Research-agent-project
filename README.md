@@ -80,9 +80,9 @@ Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, qu
 uv run uvicorn api.main:app --reload    # serves on http://127.0.0.1:8000
 ```
 
-Run it with a **single worker** and keep it on **localhost**. Runs are kept in memory, so they are lost on restart and a second worker would not see them (GET would return 404). There is no authentication yet: anyone who can reach the port can start runs (each one spends LLM and search quota) and read any run, so keep uvicorn's default `127.0.0.1` bind and do not expose it publicly.
+Run it with a **single worker** and keep it on **localhost**. Runs are stored in the SQLite checkpoint file (`CHECKPOINT_DB`, default `data/checkpoints.sqlite`), so a run waiting for outline approval survives a restart; a run that was executing when the server stopped shows as `failed`. There is no authentication yet: anyone who can reach the port can start runs (each one spends LLM and search quota) and read any run, so keep uvicorn's default `127.0.0.1` bind and do not expose it publicly.
 
-Start a run. The request waits while the planner builds the outline, then returns `202 Accepted` with a `Location` header; the rest of the run (search → read → write → verify) continues in the background:
+**1. Start a run.** The request waits while the planner builds the outline, then the run pauses for your approval (T017):
 
 ```bash
 curl -i -X POST http://127.0.0.1:8000/research \
@@ -90,10 +90,21 @@ curl -i -X POST http://127.0.0.1:8000/research \
   -d '{"topic": "electric two-wheelers India policy"}'
 # 202 Accepted
 # location: /research/<thread_id>
-# {"thread_id": "<thread_id>", "status": "running", "outline": {...}}
+# {"thread_id": "<thread_id>", "status": "awaiting_approval", "outline": {...}}
 ```
 
-Poll the run until `status` is no longer `running`:
+**2. Approve or edit the outline.** The run then continues in the background (search → read → write → verify):
+
+```bash
+curl -i -X POST http://127.0.0.1:8000/research/<thread_id>/outline \
+  -H "Content-Type: application/json" -d '{"decision": "approve"}'
+# or replace the outline (sections can be added, removed, renamed or reordered):
+#   -d '{"decision": "edit", "sections": [{"title": "Market"}, {"title": "Policy", "subtopics": ["FAME-II"]}]}'
+# 202 Accepted
+# {"thread_id": "<thread_id>", "status": "running"}
+```
+
+**3. Poll the run** until `status` is `completed` or `failed`:
 
 ```bash
 curl http://127.0.0.1:8000/research/<thread_id>
@@ -101,26 +112,28 @@ curl http://127.0.0.1:8000/research/<thread_id>
 #  "report": {...}, "version": 1, "errors": [], "error": null}
 ```
 
-`status` is one of:
+`status` is read from the run's checkpoint and is one of:
 
-| Status      | Meaning                                                            |
-|-------------|--------------------------------------------------------------------|
-| `running`   | Outline is ready; search, reading, writing and verification are in progress. `report` already lists the planned sections, with no claims yet |
-| `completed` | The run finished; `report` holds the report. While search/reader/writer/verify are still stubs, its sections have no claims |
-| `failed`    | The background run raised an error; `error` names the error type (details are in the server log) and `outline` is kept |
+| Status              | Meaning                                                            |
+|---------------------|--------------------------------------------------------------------|
+| `awaiting_approval` | The outline is ready and waits for step 2; nothing runs until then. `report` lists the planned sections, with no claims |
+| `running`           | Search, reading, writing and verification are in progress          |
+| `completed`         | The run finished; `report` holds the report                        |
+| `failed`            | The run raised an error, or stopped when the server did; `error` explains briefly (details are in the server log) and `outline` is kept |
 
 The report is checked for citation integrity before it is returned: if a claim cites a source the report does not hold, `report` is `null` and `error` says so (status and outline are still returned; the details are in the server log). `GET /health` returns `{"status": "ok"}`.
 
-At most 8 runs can be planning or running at once (`MAX_ACTIVE_RUNS` in `api/runs.py`); beyond that, POST returns `429`. Finished and failed runs don't count.
+At most 8 runs can execute at once (`MAX_ACTIVE_RUNS` in `api/runs.py`): a run counts while its planner runs (step 1) and from its outline decision until it finishes (step 2). Runs waiting for approval don't count. Beyond the cap, steps 1 and 2 return `429`.
 
 Error responses:
 
 | Code  | When                                                                   |
 |-------|------------------------------------------------------------------------|
-| `404` | `GET /research/{thread_id}` with an unknown id                         |
-| `422` | Invalid body: missing or non-string `topic`, a topic that is blank or longer than 500 characters after trimming whitespace, or unknown fields |
-| `429` | 8 runs are already planning or running; try again later               |
-| `502` | The planner returned an unusable outline after its retries (fixed message; details are in the server log) |
+| `404` | Unknown `thread_id` (GET or outline decision)                          |
+| `409` | Outline decision for a run that is not waiting for one (already approved, running or finished) |
+| `422` | Invalid body: for step 1 a missing, non-string, blank or > 500-character `topic`; for step 2 an unknown `decision`, `edit` without sections, `approve` with sections; unknown fields in either |
+| `429` | 8 runs are already executing; try again later                         |
+| `502` | The planner returned an unusable outline after its retries, or the LLM provider failed (network, rate limit...); fixed message, details in the server log |
 | `503` | A required API key is missing (e.g. `GROQ_API_KEY`); the message names the variable |
 
 ## Contributing

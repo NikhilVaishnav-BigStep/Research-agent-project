@@ -1,19 +1,27 @@
-"""Research runs behind the API: start (until the outline), resume in the background, poll.
+"""Research runs behind the API, on top of T017's outline-approval flow.
 
     from api.runs import ResearchRuns
 
-    runs = ResearchRuns.in_memory()                  # or ResearchRuns.in_memory(nodes={...})
+    runs = ResearchRuns.in_memory()                   # tests; the app uses from_settings()
     thread_id, outline = runs.start("EV two-wheelers in India")   # planner runs, then pauses
-    runs.resume(thread_id)                            # search -> reader -> writer -> verify
-    runs.get(thread_id)                               # RunResponse, or None if unknown
+    runs.decide(thread_id, OutlineDecision(decision="approve"))   # 409 unless awaiting approval
+    runs.resume(thread_id, decision)                   # search -> reader -> writer -> verify
+    runs.get(thread_id)                                # RunResponse, or None if unknown
 
-The graph is compiled with `interrupt_after=["planner"]`, so `start()` returns as soon
-as the outline exists and `resume()` continues the same checkpointed thread. This is
-where T017's outline approval plugs in (an approve endpoint instead of auto-resume).
+The graph is built with `outline_approval=True` and a checkpointer from
+`agents.research.checkpoint.get_checkpointer()` (SQLite, `CHECKPOINT_DB`), and is
+driven with `start_research` / `submit_outline_decision` from agents/research/approval.py.
 
-Storage is in memory (plan D4): the checkpointer and the status registry live in this
-process, so runs are lost on restart and the server must run with a single worker.
-A persistent checkpointer can be used later by passing its graph to `ResearchRuns(graph)`.
+A run's status is read from its checkpoint, so it survives restarts:
+
+    interrupt pending           -> awaiting_approval
+    executing in this process   -> running
+    nothing left to run         -> completed
+    a task failed, or stopped   -> failed
+
+The only in-process state is `_active`, the thread_ids currently executing (planner
+in POST, resume in a background task). It shrinks as runs finish, so nothing grows
+without bound here; checkpoints are kept in the SQLite file by design (T017).
 
 Clients only ever see fixed error messages; exception details go to the log, keyed by
 thread_id, because provider errors can carry URLs, response bodies or LLM output.
@@ -21,18 +29,24 @@ thread_id, because provider errors can carry URLs, response bodies or LLM output
 
 import logging
 import threading
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import uuid4
 
-from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import StateSnapshot
 from pydantic import ValidationError
 
-from agents.research.graph import NodeFn, build_research_graph, run_research
+from agents.research.approval import (
+    OutlineDecision,
+    pending_outline_request,
+    start_research,
+    submit_outline_decision,
+    thread_config,
+)
+from agents.research.checkpoint import get_checkpointer
+from agents.research.graph import APPROVAL_NODE, NodeFn, build_research_graph
 from agents.research.planner import PlannerError
-from agents.research.state import Outline, checkpoint_serde
+from agents.research.state import Outline
 from api.schemas import RunResponse, RunStatus
 from core.config import ConfigError
 from core.models import Report
@@ -40,144 +54,202 @@ from core.tracing import run_config
 
 logger = logging.getLogger(__name__)
 
-# Runs that may be planning or running at once. Each holds a threadpool thread for its
-# whole duration (planner in the POST request, the rest in a background task), so the cap
-# keeps anyio's default pool of 40 threads from filling up.
+# Runs that may execute at once (planning in POST, or resumed after approval). Each
+# holds a threadpool thread while it runs, so the cap keeps anyio's default pool of 40
+# threads free for other requests. Runs waiting for approval hold nothing and don't count.
 MAX_ACTIVE_RUNS = 8
 
+# Top-level packages whose exceptions mean "the LLM/search provider failed" (502),
+# not a bug in our code (500). SDKs are matched by module so none has to be imported.
+PROVIDER_PACKAGES = frozenset({"groq", "google", "httpx", "openai", "anthropic", "requests"})
+
 INTEGRITY_ERROR = "report failed citation integrity; details are in the server log"
+RUN_FAILED = "run failed; details are in the server log"
+RUN_STOPPED = "run stopped before finishing (e.g. the server restarted); start a new run"
 
 
 class TooManyRunsError(RuntimeError):
-    """MAX_ACTIVE_RUNS runs are already planning or running. The API answers 429."""
+    """MAX_ACTIVE_RUNS runs are already executing. The API answers 429."""
 
 
-@dataclass(frozen=True)
-class _Run:
-    """Registry entry for one run."""
+class ProviderError(RuntimeError):
+    """The LLM or search provider failed while starting a run. The API answers 502."""
 
-    topic: str
-    status: RunStatus
-    error: str | None = None
+
+class RunNotFoundError(LookupError):
+    """No run with that thread_id. The API answers 404."""
+
+
+class RunConflictError(RuntimeError):
+    """The run is not waiting for an outline decision (or is already running). 409."""
+
+
+def is_provider_error(exc: BaseException) -> bool:
+    """True for network errors and exceptions raised by a provider SDK."""
+    if isinstance(exc, OSError):
+        return True
+    return any(cls.__module__.split(".")[0] in PROVIDER_PACKAGES for cls in type(exc).__mro__)
 
 
 class ResearchRuns:
-    """Starts, resumes and reads research runs; one LangGraph thread per run.
+    """Starts runs, applies outline decisions, resumes and reads runs (one thread per run)."""
 
-    In-memory, single process/worker only (plan D4). The registry is guarded by a
-    lock because routes and background tasks run on different threads.
-    """
-
-    def __init__(self, graph: Any) -> None:
-        """`graph` must be compiled with a checkpointer and `interrupt_after=["planner"]`.
+    def __init__(self, graph: Any, *, on_close: Callable[[], None] | None = None) -> None:
+        """`graph` must be built with a checkpointer and `outline_approval=True`.
 
         Raises:
-            ValueError: the graph would not pause after the planner, or could not resume.
+            ValueError: the graph has no checkpointer or no outline-approval step.
         """
-        if graph.checkpointer is None or "planner" not in (graph.interrupt_after_nodes or ()):
+        if graph.checkpointer is None or APPROVAL_NODE not in graph.nodes:
             raise ValueError(
-                'ResearchRuns needs a graph built with a checkpointer and interrupt_after=["planner"]'
+                "ResearchRuns needs a graph built with a checkpointer and outline_approval=True"
             )
         self._graph = graph
-        self._runs: dict[str, _Run] = {}
-        self._starting = 0  # runs whose planner is executing (not yet in _runs)
+        self._on_close = on_close
+        self._active: set[str] = set()
         self._lock = threading.Lock()
 
     @classmethod
+    def from_checkpointer(
+        cls, checkpointer: Any, nodes: Mapping[str, NodeFn] | None = None
+    ) -> "ResearchRuns":
+        """Runs on `checkpointer`; `close()` closes its connection. `nodes` overrides graph nodes."""
+        graph = build_research_graph(nodes, checkpointer=checkpointer, outline_approval=True)
+        return cls(graph, on_close=checkpointer.conn.close)
+
+    @classmethod
+    def from_settings(cls) -> "ResearchRuns":
+        """Runs on the SQLite checkpoint file from `CHECKPOINT_DB` (what the app uses)."""
+        return cls.from_checkpointer(get_checkpointer())
+
+    @classmethod
     def in_memory(cls, nodes: Mapping[str, NodeFn] | None = None) -> "ResearchRuns":
-        """Runs backed by an in-memory checkpointer. `nodes` overrides graph nodes (tests)."""
-        graph = build_research_graph(
-            nodes,
-            checkpointer=InMemorySaver(serde=checkpoint_serde()),
-            interrupt_after=["planner"],
-        )
-        return cls(graph)
+        """Runs on an in-memory SQLite checkpointer (tests)."""
+        return cls.from_checkpointer(get_checkpointer(":memory:"), nodes)
+
+    def close(self) -> None:
+        if self._on_close is not None:
+            self._on_close()
+
+    # ------------------------------------------------------------------ actions
 
     def start(self, topic: str) -> tuple[str, Outline]:
-        """Run the planner for `topic` and pause. Returns (thread_id, outline).
+        """Run the planner for `topic` and pause for outline approval. Returns (thread_id, outline).
 
         Raises:
-            TooManyRunsError: MAX_ACTIVE_RUNS runs are already planning or running.
-            PlannerError: the LLM never returned a usable outline (nothing is registered).
-            ConfigError: a required API key is missing (nothing is registered).
+            TooManyRunsError: MAX_ACTIVE_RUNS runs are already executing.
+            PlannerError: the LLM never returned a usable outline.
+            ConfigError: a required API key is missing.
+            ProviderError: the LLM provider failed (network, rate limit, auth...).
         """
-        with self._lock:
-            active = self._starting + sum(r.status == "running" for r in self._runs.values())
-            if active >= MAX_ACTIVE_RUNS:
-                raise TooManyRunsError(f"{active} research runs are already in progress")
-            self._starting += 1
         thread_id = str(uuid4())
+        self._claim(thread_id)
+        topic = topic.strip()
         try:
-            logger.info("research.started thread_id=%s topic_chars=%d", thread_id, len(topic.strip()))
-            values = run_research(topic, thread_id=thread_id, graph=self._graph)  # pauses after planner
-            outline: Outline = values["outline"]
-            with self._lock:
-                self._runs[thread_id] = _Run(topic=values["topic"], status="running")
+            logger.info("research.started thread_id=%s topic_chars=%d", thread_id, len(topic))
+            config = run_config("research", topic=topic, thread_id=thread_id)
+            result = start_research(self._graph, topic, thread_id, config=config)
+            outline: Outline = result["outline"]
         except Exception as exc:
+            expected = isinstance(exc, (PlannerError, ConfigError))
             # Expected failures are logged by type only: PlannerError messages quote the
-            # topic, which is never logged. Anything else is a bug and gets a traceback.
+            # topic, which is never logged. Anything else gets a traceback.
             logger.error(
                 "research.start_failed thread_id=%s error_type=%s",
                 thread_id,
                 type(exc).__name__,
-                exc_info=not isinstance(exc, (PlannerError, ConfigError)),
+                exc_info=not expected,
             )
+            if not expected and is_provider_error(exc):
+                raise ProviderError(type(exc).__name__) from exc
             raise
         finally:
-            with self._lock:
-                self._starting -= 1
+            self._release(thread_id)
         logger.info(
-            "research.outline_ready thread_id=%s sections=%d", thread_id, len(outline.sections)
+            "research.awaiting_approval thread_id=%s sections=%d", thread_id, len(outline.sections)
         )
         return thread_id, outline
 
-    def resume(self, thread_id: str) -> None:
-        """Continue a paused run to the end and record `completed` or `failed`."""
-        with self._lock:
-            run = self._runs.get(thread_id)
-        if run is None:
-            logger.warning("research.resume_unknown thread_id=%s", thread_id)
-            return
-        config = run_config("research", topic=run.topic, thread_id=thread_id)
+    def decide(self, thread_id: str, decision: OutlineDecision) -> None:
+        """Accept an outline decision and mark the run running; the caller then calls `resume`.
+
+        Raises:
+            RunNotFoundError: unknown thread_id.
+            RunConflictError: the run is executing or not waiting for an outline decision.
+            TooManyRunsError: MAX_ACTIVE_RUNS runs are already executing.
+        """
+        if not self._snapshot(thread_id).values:
+            raise RunNotFoundError(thread_id)
+        with self._lock:  # check-and-claim in one step: a second decision gets a 409
+            if thread_id in self._active:
+                raise RunConflictError("the run is already running")
+            if pending_outline_request(self._graph, thread_id) is None:
+                raise RunConflictError("the run is not waiting for an outline decision")
+            if len(self._active) >= MAX_ACTIVE_RUNS:
+                raise TooManyRunsError(f"{len(self._active)} research runs are already executing")
+            self._active.add(thread_id)
+        logger.info(
+            "research.outline_decision thread_id=%s decision=%s sections=%d",
+            thread_id,
+            decision.decision,
+            len(decision.sections or []),
+        )
+
+    def resume(self, thread_id: str, decision: OutlineDecision) -> None:
+        """Continue a run claimed by `decide` to the end (runs as a background task).
+
+        Failures are not re-raised (Starlette drops background-task exceptions): the
+        failed task stays in the checkpoint, so `get` reports `failed`.
+        """
         try:
-            result = self._graph.invoke(None, config)
-        # Records a background-job failure: Starlette drops exceptions raised in
-        # background tasks, so without this a failed run would stay "running" forever.
-        # This is not provider fallback; nothing is retried or swallowed silently.
+            topic = self._snapshot(thread_id).values["topic"]
+            config = run_config("research", topic=topic, thread_id=thread_id)
+            result = submit_outline_decision(
+                self._graph, thread_id, decision.sections, config=config
+            )
         except Exception as exc:
-            error = f"Run failed ({type(exc).__name__}); details are in the server log."
-            self._set(thread_id, _Run(run.topic, "failed", error))
             logger.exception(
                 "research.failed thread_id=%s error_type=%s", thread_id, type(exc).__name__
             )
             return
-        self._set(thread_id, _Run(run.topic, "completed"))
+        finally:
+            self._release(thread_id)
         logger.info("research.completed thread_id=%s version=%d", thread_id, result.get("version", 0))
 
-    def get(self, thread_id: str) -> RunResponse | None:
-        """The run's status, outline and report, or None if the thread is unknown.
+    # ------------------------------------------------------------------ reads
 
-        Only runs that `start()` registered are visible: a run whose planner failed
-        left a checkpoint but no thread_id was ever returned for it.
-        """
-        with self._lock:
-            run = self._runs.get(thread_id)
-        if run is None:
+    def get(self, thread_id: str) -> RunResponse | None:
+        """The run's status, outline and report, or None if the thread is unknown."""
+        snapshot = self._snapshot(thread_id)
+        values = snapshot.values
+        if not values:
             return None
-        config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
-        values = self._graph.get_state(config).values  # always set: start() registers after the planner checkpoint
+        status, error = self._status(thread_id, snapshot)
         outline: Outline | None = values.get("outline")
         report, integrity_error = self._build_report(thread_id, values, outline)
         return RunResponse(
             thread_id=thread_id,
-            status=run.status,
-            topic=run.topic,
+            status=status,
+            topic=values["topic"],
             outline=outline,
             report=report,
             version=values.get("version", 0),
             errors=values.get("errors", []),
-            error=run.error or integrity_error,
+            error=error or integrity_error,
         )
+
+    def _status(self, thread_id: str, snapshot: StateSnapshot) -> tuple[RunStatus, str | None]:
+        with self._lock:
+            if thread_id in self._active:
+                return "running", None
+        if snapshot.interrupts:
+            return "awaiting_approval", None
+        if not snapshot.next:
+            return "completed", None
+        if any(task.error for task in snapshot.tasks):
+            return "failed", RUN_FAILED
+        # Work is left but nothing is executing it: the process stopped mid-run.
+        return "failed", RUN_STOPPED
 
     def _build_report(
         self, thread_id: str, values: dict[str, Any], outline: Outline | None
@@ -199,6 +271,17 @@ class ResearchRuns:
             return None, INTEGRITY_ERROR
         return report, None
 
-    def _set(self, thread_id: str, run: _Run) -> None:
+    # ------------------------------------------------------------------ helpers
+
+    def _snapshot(self, thread_id: str) -> StateSnapshot:
+        return self._graph.get_state(thread_config(thread_id))
+
+    def _claim(self, thread_id: str) -> None:
         with self._lock:
-            self._runs[thread_id] = run
+            if len(self._active) >= MAX_ACTIVE_RUNS:
+                raise TooManyRunsError(f"{len(self._active)} research runs are already executing")
+            self._active.add(thread_id)
+
+    def _release(self, thread_id: str) -> None:
+        with self._lock:
+            self._active.discard(thread_id)

@@ -298,3 +298,14 @@ def test_relative_checkpoint_path_is_under_project_root():
     custom = Settings(checkpoint_db="data/x.sqlite")
     assert custom.checkpoint_db_path() == PROJECT_ROOT / "data" / "x.sqlite"
     assert Settings().checkpoint_db_path() == PROJECT_ROOT / "data" / "checkpoints.sqlite"
+
+
+def test_thread_config_keeps_tracing_config_and_sets_thread_id():
+    traced = {"tags": ["module:research"], "metadata": {"topic": "EVs"}, "configurable": {"thread_id": "old", "x": 1}}
+
+    config = thread_config("t1", traced)
+
+    assert config["configurable"] == {"thread_id": "t1", "x": 1}
+    assert config["tags"] == ["module:research"] and config["metadata"] == {"topic": "EVs"}
+    assert traced["configurable"]["thread_id"] == "old"  # caller's config not mutated
+    assert thread_config("t2") == {"configurable": {"thread_id": "t2"}}

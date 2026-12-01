@@ -5,7 +5,8 @@
     ResearchRequest(topic="  EV two-wheelers in India  ").topic   # "EV two-wheelers in India"
 
 Responses reuse the domain models (`Outline`, `Report`, `ErrorRecord`) so the API
-returns exactly what the graph produced; `Report` re-checks citation integrity.
+returns exactly what the graph produced; `Report` re-checks citation integrity. The
+outline-decision body is T017's `OutlineDecision` (agents/research/approval.py).
 """
 
 from typing import Literal
@@ -15,7 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from agents.research.state import ErrorRecord, Outline
 from core.models import Report
 
-RunStatus = Literal["running", "completed", "failed"]
+# awaiting_approval: paused after the planner (T017) until POST /research/{id}/outline.
+RunStatus = Literal["awaiting_approval", "running", "completed", "failed"]
 
 
 class ResearchRequest(BaseModel):
@@ -28,11 +30,18 @@ class ResearchRequest(BaseModel):
 
 
 class StartResponse(BaseModel):
-    """Returned by `POST /research` once the outline is ready."""
+    """Returned by `POST /research`: the planned outline, waiting for approval."""
 
     thread_id: str
     status: RunStatus
     outline: Outline
+
+
+class DecisionResponse(BaseModel):
+    """Returned by `POST /research/{thread_id}/outline` once the run resumes."""
+
+    thread_id: str
+    status: RunStatus
 
 
 class RunResponse(BaseModel):
