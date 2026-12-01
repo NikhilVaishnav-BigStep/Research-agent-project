@@ -79,7 +79,7 @@ Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, qu
 
 ### Disk cache
 
-Search results and fetched page text are cached in `data/cache.sqlite` (`CACHE_DB`), so re-running a topic during development or evaluation spends no search quota and downloads nothing again until entries are older than `CACHE_TTL_HOURS` (7 days). Only successes are cached; failures and empty results are retried. Turn it off with `CACHE_ENABLED=false`, or manage it from the command line:
+Search results and fetched page text are cached in `data/cache.sqlite` (`CACHE_DB`), so re-running a topic during development or evaluation spends no search quota and downloads nothing again until entries are older than `CACHE_TTL_HOURS` (7 days). Only full answers from the first search provider and readable pages are cached; short, empty, failed and fallback answers are retried. References show when each page was actually downloaded. Turn it off with `CACHE_ENABLED=false`, or manage it from the command line:
 
 ```bash
 uv run python -m tools.cache stats                       # entries per namespace

@@ -15,7 +15,8 @@ Caching (T016): `read_page` stores the extracted text in the disk cache
 `CACHE_TTL_HOURS` is not downloaded again. Only readable pages are cached; a
 `FetchError` is never cached, so unreadable pages are retried. A cache hit skips the
 network entirely (and so the public-host check, which already passed when the page
-was first fetched).
+was first fetched). `read_page_entry` also returns when the text was downloaded (the
+cache entry's time on a hit), so `Source.retrieved_at` shows the real retrieval date.
 
 Safety: URLs come from web search results, so they are untrusted. Only http(s)
 URLs whose host resolves to public IP addresses are fetched, and every redirect
@@ -29,6 +30,8 @@ import ipaddress
 import re
 import socket
 import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -167,8 +170,22 @@ def extract_text(html: str, url: str | None = None) -> str:
 USE_SETTINGS: Any = object()
 
 
-def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT, cache: DiskCache | None = USE_SETTINGS) -> str:
-    """Fetch `url` and return its main text (from the disk cache when it holds the page).
+@dataclass(frozen=True)
+class PageText:
+    """A page's main text and when it was actually downloaded (UTC).
+
+    On a cache hit `fetched_at` is when the cached copy was downloaded, not now, so a
+    reference list can show the real retrieval date.
+    """
+
+    text: str
+    fetched_at: datetime
+
+
+def read_page_entry(
+    url: str, *, timeout: float = DEFAULT_TIMEOUT, cache: DiskCache | None = USE_SETTINGS
+) -> PageText:
+    """Fetch `url` (or take it from the disk cache) and return its text with its download time.
 
     Args:
         cache: Disk cache to use; by default the configured one (None if disabled).
@@ -181,15 +198,34 @@ def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT, cache: DiskCache | 
         cache = get_cache()
     key = normalize_url(url)
     if cache is not None:
-        cached = cache.get(PAGE_NAMESPACE, key)
-        if isinstance(cached, str) and cached.strip():
-            return cached
+        entry = cache.get_entry(PAGE_NAMESPACE, key)
+        # A blank or non-string value (corrupt or foreign entry) is ignored: fetch again.
+        if entry is not None and isinstance(entry[0], str) and entry[0].strip():
+            return PageText(text=entry[0], fetched_at=entry[1])
     text = extract_text(fetch_html(url, timeout=timeout), url)
     if not text:
         raise FetchError("no readable text on the page")
     if cache is not None:
         cache.set(PAGE_NAMESPACE, key, text)
-    return text
+    return PageText(text=text, fetched_at=datetime.now(timezone.utc))
 
 
-__all__ = ["FetchError", "check_public_url", "decode_html", "extract_text", "fetch_html", "read_page"]
+def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT, cache: DiskCache | None = USE_SETTINGS) -> str:
+    """Fetch `url` and return its main text (from the disk cache when it holds the page).
+
+    Raises:
+        FetchError: The page could not be fetched or has no readable text.
+    """
+    return read_page_entry(url, timeout=timeout, cache=cache).text
+
+
+__all__ = [
+    "FetchError",
+    "PageText",
+    "check_public_url",
+    "decode_html",
+    "extract_text",
+    "fetch_html",
+    "read_page",
+    "read_page_entry",
+]

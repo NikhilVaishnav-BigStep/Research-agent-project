@@ -17,8 +17,14 @@ raised only when every provider fails. Tavily is skipped with a warning when
 
 Results are cached on disk (`tools.cache`, T016) under the provider chain, the query
 and `k`, so a repeated search costs no provider quota until the entry expires
-(`CACHE_TTL_HOURS`). Only non-empty results are cached; empty results and failures are
-always retried. `CACHE_ENABLED=false` turns this off.
+(`CACHE_TTL_HOURS`). `CACHE_ENABLED=false` turns this off. Only a "normal" answer is
+cached (see `is_cacheable`): a full list of `k` results from the chain's first
+provider. Everything else is retried on the next call:
+
+* empty, short or failed answers, so a section the search node left short of sources
+  is really searched again on the next run instead of replaying the same short list;
+* fallback answers (the first provider failed or found nothing), so one Tavily rate
+  limit does not pin the ddgs results for the whole TTL once Tavily recovers.
 
 Only provider/network failures trigger fallback: adapters translate their library's
 errors into `SearchProviderError`, and `OSError` covers connection errors and timeouts.
@@ -307,6 +313,11 @@ def _default_search() -> FallbackSearch:
 USE_SETTINGS: Any = object()
 
 
+def is_cacheable(results: Sequence[SearchResult], chain: FallbackSearch, k: int) -> bool:
+    """True for a full answer (`k` results) from the chain's first provider."""
+    return len(results) >= k and all(r.provider == chain.providers[0].name for r in results)
+
+
 def search(
     query: str,
     k: int = 5,
@@ -341,7 +352,7 @@ def search(
                 logger.debug("Search cache hit for %r (%d results)", query, len(results))
                 return results
     results = chain.search(query, k)
-    if cache is not None and results:
+    if cache is not None and is_cacheable(results, chain, k):
         cache.set(SEARCH_NAMESPACE, key, [r.model_dump(mode="json") for r in results])
     return results
 

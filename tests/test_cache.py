@@ -11,7 +11,8 @@ from core.config import PROJECT_ROOT, Settings
 from tools import cache as cache_module
 from tools import fetch, search
 from tools.cache import PAGE_NAMESPACE, SEARCH_NAMESPACE, DiskCache, get_cache, main, make_key
-from tools.fetch import FetchError, read_page
+from core.models import normalize_url
+from tools.fetch import FetchError, read_page, read_page_entry
 from tools.search import FallbackSearch, SearchProviderError, SearchResult
 
 HOUR = 3600.0
@@ -123,6 +124,42 @@ def test_ttl_must_be_positive(tmp_path):
         DiskCache(tmp_path / "c.sqlite", 0)
 
 
+def test_expiry_does_not_delete_a_value_written_meanwhile(tmp_path):
+    """Review: a fresh value written between reading an expired row and deleting it
+    must survive (the DELETE also matches the expired row's created_at)."""
+    path = tmp_path / "race.sqlite"
+    writer = DiskCache(path, HOUR, clock=lambda: 10 * HOUR)
+    old = DiskCache(path, HOUR, clock=lambda: 0.0)
+    old.set("page", "u", "stale")
+
+    def clock_that_lets_another_process_write():
+        writer.set("page", "u", "fresh")  # lands after the SELECT, before the DELETE
+        return 10 * HOUR
+
+    reader = DiskCache(path, HOUR, clock=clock_that_lets_another_process_write)
+    assert reader.get("page", "u") is None  # it read the stale row
+    assert writer.get("page", "u") == "fresh"  # the fresh row survived
+
+
+def test_unserializable_keys_and_values_never_raise(disk, caplog):
+    disk.set("page", object(), "x")
+    disk.set("page", "u", {"bad": object()})
+    disk.set("page", "nan", float("nan"))  # stored: json allows NaN by default
+    assert disk.get("page", object()) is None
+    assert disk.get_entry("page", {1, 2}) is None
+    assert disk.get("page", "u") is None
+    assert caplog.text.count("Cache") >= 3
+
+
+def test_get_entry_returns_when_it_was_stored(disk, clock):
+    disk.set("page", "u", "text")
+    stored = clock.now
+    clock.now += 60
+    value, stored_at = disk.get_entry("page", "u")
+    assert value == "text"
+    assert stored_at.timestamp() == stored and stored_at.tzinfo is not None
+
+
 # ------------------------------------------------------------------------- settings
 
 
@@ -170,10 +207,15 @@ def test_cli_stats_clear_prune(monkeypatch, tmp_path, capsys):
 # ---------------------------------------------------------------------------- search
 
 
-class CountingProvider:
-    name = "fake"
+def hits(n: int, tag: str = "") -> list[SearchResult]:
+    return [SearchResult(title=f"Hit {i}", url=f"https://site{i}.example/{tag}") for i in range(n)]
 
-    def __init__(self, results=None, error=None):
+
+class CountingProvider:
+    """Returns its scripted results (stamped with its own name, as real adapters do)."""
+
+    def __init__(self, results=None, error=None, name="fake"):
+        self.name = name
         self.calls = 0
         self.results = results
         self.error = error
@@ -182,38 +224,106 @@ class CountingProvider:
         self.calls += 1
         if self.error:
             raise self.error
-        return list(self.results or [])[:k]
+        return [r.model_copy(update={"provider": self.name}) for r in (self.results or [])[:k]]
 
 
-HIT = SearchResult(title="EV market", url="https://example.com/ev", snippet="s", provider="fake")
-
-
-def use_chain(monkeypatch, provider):
+def use_chain(monkeypatch, *providers):
     # lru_cache-wrapped like the real one: the conftest calls `_default_search.cache_clear()`.
-    monkeypatch.setattr(search, "_default_search", lru_cache(lambda: FallbackSearch([provider])))
+    monkeypatch.setattr(search, "_default_search", lru_cache(lambda: FallbackSearch(list(providers))))
 
 
 def test_repeated_search_is_served_from_cache(monkeypatch, disk):
-    provider = CountingProvider([HIT])
+    provider = CountingProvider(hits(5))
     use_chain(monkeypatch, provider)
     first = search.search("EV  market", 5, cache=disk)
     second = search.search("EV market", 5, cache=disk)  # whitespace-normalised: same key
-    assert first == second == [HIT]
+    assert first == second and len(first) == 5
     assert provider.calls == 1
     assert disk.stats() == {SEARCH_NAMESPACE: 1}
 
 
 def test_search_key_includes_k_and_provider_chain(monkeypatch, disk):
-    provider = CountingProvider([HIT])
+    provider = CountingProvider(hits(5))
     use_chain(monkeypatch, provider)
     search.search("q", 5, cache=disk)
     search.search("q", 3, cache=disk)
     assert provider.calls == 2
-    other = CountingProvider([HIT])
-    other.name = "other"
+    other = CountingProvider(hits(5), name="other")
     use_chain(monkeypatch, other)
     search.search("q", 5, cache=disk)
     assert other.calls == 1
+
+
+def test_short_result_list_is_not_cached(monkeypatch, disk):
+    """Review #1: a short answer is retried, so a short section can find more next time."""
+    provider = CountingProvider(hits(2))
+    use_chain(monkeypatch, provider)
+    assert len(search.search("niche", 5, cache=disk)) == 2
+    provider.results = hits(5)  # the provider has more results now
+    assert len(search.search("niche", 5, cache=disk)) == 5
+    assert provider.calls == 2
+    assert search.search("niche", 5, cache=disk)  # a full answer is cached
+    assert provider.calls == 2
+
+
+def test_fallback_answer_is_not_cached(monkeypatch, disk):
+    """Review #2: one Tavily failure must not pin the ddgs answer for the whole TTL."""
+    tavily = CountingProvider(hits(5, "t"), error=SearchProviderError("429"), name="tavily")
+    ddgs = CountingProvider(hits(5, "d"), name="ddgs")
+    use_chain(monkeypatch, tavily, ddgs)
+
+    fallback = search.search("q", 5, cache=disk)
+    assert {r.provider for r in fallback} == {"ddgs"}
+    assert disk.stats() == {}
+
+    tavily.error = None  # Tavily recovers
+    recovered = search.search("q", 5, cache=disk)
+    assert {r.provider for r in recovered} == {"tavily"}
+    assert tavily.calls == 2
+    search.search("q", 5, cache=disk)  # Tavily's own answer is cached
+    assert tavily.calls == 2 and ddgs.calls == 1
+
+
+def test_fallback_after_empty_first_provider_is_not_cached(monkeypatch, disk):
+    first = CountingProvider([], name="tavily")
+    second = CountingProvider(hits(5), name="ddgs")
+    use_chain(monkeypatch, first, second)
+    search.search("q", 5, cache=disk)
+    search.search("q", 5, cache=disk)
+    assert first.calls == 2 and second.calls == 2
+
+
+def test_is_cacheable():
+    chain = FallbackSearch([CountingProvider(name="tavily"), CountingProvider(name="ddgs")])
+    full = [r.model_copy(update={"provider": "tavily"}) for r in hits(3)]
+    assert search.is_cacheable(full, chain, 3)
+    assert not search.is_cacheable(full[:2], chain, 3)
+    assert not search.is_cacheable([r.model_copy(update={"provider": "ddgs"}) for r in full], chain, 3)
+    assert not search.is_cacheable([], chain, 3)
+
+
+def test_short_section_is_searched_again_on_the_next_run(monkeypatch, disk):
+    """Review #1 end to end: the search node retries a section left short of sources,
+    and the retry reaches the provider instead of replaying cached short lists."""
+    from agents.research import search as search_node
+    from agents.research.state import Outline, OutlineSection, new_research_state
+
+    provider = CountingProvider(hits(1, "only"))  # every query finds the same single page
+    use_chain(monkeypatch, provider)
+    monkeypatch.setattr(search_node, "_web_search", lambda query, k: search.search(query, k, cache=disk))
+    state = new_research_state("EVs")
+    state["outline"] = Outline(topic="EVs", sections=[OutlineSection(title="Market")])
+
+    update = search_node.search(state)
+    calls = provider.calls
+    assert len(update["section_sources"]["market"].source_ids) == 1  # short: 1 of 3
+
+    provider.results = hits(5, "more")  # the web has more now
+    state["section_sources"] = update["section_sources"]
+    state["sources"] = update["sources"]
+    retry = search_node.search(state)
+    assert provider.calls > calls
+    assert len(retry["section_sources"]["market"].source_ids) >= 3
 
 
 def test_empty_results_and_failures_are_not_cached(monkeypatch, disk):
@@ -233,7 +343,7 @@ def test_empty_results_and_failures_are_not_cached(monkeypatch, disk):
 
 
 def test_expired_search_is_refetched(monkeypatch, disk, clock):
-    provider = CountingProvider([HIT])
+    provider = CountingProvider(hits(5))
     use_chain(monkeypatch, provider)
     search.search("q", cache=disk)
     clock.now += HOUR + 1
@@ -242,15 +352,15 @@ def test_expired_search_is_refetched(monkeypatch, disk, clock):
 
 
 def test_unreadable_cached_search_entry_is_refetched(monkeypatch, disk):
-    provider = CountingProvider([HIT])
+    provider = CountingProvider(hits(5))
     use_chain(monkeypatch, provider)
     disk.set(SEARCH_NAMESPACE, ["fake", "q", 5], [{"title": "", "url": "not a url"}])
-    assert search.search("q", 5, cache=disk) == [HIT]
+    assert len(search.search("q", 5, cache=disk)) == 5
     assert provider.calls == 1
 
 
 def test_search_without_cache_always_calls_provider(monkeypatch):
-    provider = CountingProvider([HIT])
+    provider = CountingProvider(hits(5))
     use_chain(monkeypatch, provider)
     search.search("q")  # default cache: disabled in tests
     search.search("q", cache=None)
@@ -298,6 +408,27 @@ def test_unreadable_pages_are_not_cached(monkeypatch, disk):
             read_page("https://example.com/b", cache=disk)
     assert len(calls) == 2 and len(calls_empty) == 2
     assert disk.stats() == {}
+
+
+@pytest.mark.parametrize("bad", ["", "   ", 42, ["text"], {"text": "x"}, None])
+def test_blank_or_non_string_cached_page_is_refetched(monkeypatch, disk, bad):
+    """Review: a corrupt or foreign page entry is ignored and the page fetched again."""
+    calls = counting_fetch(monkeypatch)
+    disk.set(PAGE_NAMESPACE, normalize_url("https://example.com/a"), bad)
+    assert read_page("https://example.com/a", cache=disk) == "Article text."
+    assert len(calls) == 1
+    assert disk.get(PAGE_NAMESPACE, normalize_url("https://example.com/a")) == "Article text."
+
+
+def test_cached_page_keeps_its_download_time(monkeypatch, disk, clock):
+    """Review: References must show when the page was downloaded, not the run date."""
+    counting_fetch(monkeypatch)
+    downloaded = clock.now
+    first = read_page_entry("https://example.com/a", cache=disk)
+    clock.now = downloaded + 1800  # a later run, 30 min on (inside this cache's 1 h TTL)
+    again = read_page_entry("https://example.com/a", cache=disk)
+    assert again.text == first.text
+    assert again.fetched_at.timestamp() == downloaded
 
 
 def test_read_page_uses_configured_cache(monkeypatch, tmp_path):

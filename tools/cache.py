@@ -38,6 +38,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -102,8 +103,17 @@ class DiskCache:
 
     def get(self, namespace: str, key: Any) -> Any | None:
         """The cached value, or None on a miss, an expired entry or a cache error."""
-        hashed = make_key(key)
+        entry = self.get_entry(namespace, key)
+        return None if entry is None else entry[0]
+
+    def get_entry(self, namespace: str, key: Any) -> tuple[Any, datetime] | None:
+        """`(value, stored_at)` (UTC), or None on a miss, an expired entry or a cache error.
+
+        Never raises: an unhashable key, a SQLite/OS error or an unreadable value is
+        logged and counts as a miss.
+        """
         try:
+            hashed = make_key(key)
             with closing(self._connect()) as conn:
                 row = conn.execute(
                     "SELECT value, created_at FROM cache WHERE namespace = ? AND key = ?",
@@ -113,24 +123,33 @@ class DiskCache:
                     return None
                 value, created_at = row
                 if self._clock() - created_at > self.ttl_seconds:
+                    # Only the expired row: a fresh value written meanwhile has another created_at.
                     with conn:
-                        conn.execute("DELETE FROM cache WHERE namespace = ? AND key = ?", (namespace, hashed))
+                        conn.execute(
+                            "DELETE FROM cache WHERE namespace = ? AND key = ? AND created_at = ?",
+                            (namespace, hashed, created_at),
+                        )
                     return None
-            return json.loads(value)
-        except (sqlite3.Error, OSError, ValueError) as exc:
+            return json.loads(value), datetime.fromtimestamp(created_at, tz=timezone.utc)
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as exc:
             logger.warning("Cache read failed for %s (%s); treating as a miss", namespace, exc)
             return None
 
     def set(self, namespace: str, key: Any, value: Any) -> None:
-        """Store `value` (JSON-serializable), replacing any entry. Errors are logged, not raised."""
+        """Store `value` (JSON-serializable), replacing any entry.
+
+        Never raises: an unserializable key or value, or a SQLite/OS error, is logged
+        and the value is simply not cached.
+        """
         try:
             payload = json.dumps(value, ensure_ascii=False)
+            hashed = make_key(key)
             with closing(self._connect()) as conn, conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO cache (namespace, key, value, created_at) VALUES (?, ?, ?, ?)",
-                    (namespace, make_key(key), payload, self._clock()),
+                    (namespace, hashed, payload, self._clock()),
                 )
-        except (sqlite3.Error, OSError) as exc:
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             logger.warning("Cache write failed for %s (%s); continuing without caching", namespace, exc)
 
     def clear(self, namespace: str | None = None) -> int:

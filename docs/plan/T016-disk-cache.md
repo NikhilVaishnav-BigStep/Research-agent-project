@@ -57,3 +57,25 @@ key includes `k` and chain, empty/failure not cached, expiry, bad cached entry,
 bypass); pages (hit across URL forms, failures not cached, configured default); and
 a whole-graph re-run that makes no new search or fetch calls. The conftest turns the
 cache off for every other test.
+
+## Review on PR #24
+
+1. **Short sections never re-searched:** only a full answer (`k` results) is cached
+   (`tools.search.is_cacheable`). A section left short of sources got short, empty or
+   failed answers, so none of its queries are cached and the next run really searches
+   again (test through the real search node). Remaining edge: a section of 4 full
+   answers that all overlap to < 3 unique URLs still replays them for the TTL; a live
+   provider would mostly return the same pages anyway.
+2. **Fallback answers pinned:** cached only when every result came from the chain's
+   first provider, so a ddgs answer after a Tavily failure (or empty answer) is retried.
+3. **Retrieval date:** `read_page_entry()` returns `PageText(text, fetched_at)`;
+   `fetched_at` is the cache entry's time on a hit. The reader sets
+   `Source.retrieved_at` from it (a `read_fn` returning `str` leaves it unchanged).
+4. **Expiry race:** the delete of an expired row also matches its `created_at`.
+5. **Never raises:** key hashing is inside the `try`; `set()` also catches
+   `TypeError`/`ValueError` (unserializable key/value).
+6. **Test:** `read_page` ignores a blank or non-string cached value and refetches.
+
+Follow-ups left open (as the review says): file growth (no automatic prune; full page
+text stored though the reader keeps 6000 chars) and a minimum-length check so
+bot-check / cookie-wall pages are not cached.
