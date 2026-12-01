@@ -214,6 +214,7 @@ def test_graph_search_then_read_attaches_text_to_source_ids():
             "search": make_search_node(fake_search),
             "reader": make_reader_node(FakeReader()),
             "writer": stubs.writer,  # the real writer needs an LLM
+            "verify": stubs.verify,
         },
         checkpointer=InMemorySaver(serde=checkpoint_serde()),
     )

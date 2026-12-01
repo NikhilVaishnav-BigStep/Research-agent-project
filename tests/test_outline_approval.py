@@ -50,7 +50,8 @@ class SearchSpy:
 
 
 def make_graph(checkpointer=None, spy=None):
-    nodes = {"planner": three_section_planner, "writer": stubs.writer}  # real writer needs an LLM
+    # The real writer and verify need an LLM.
+    nodes = {"planner": three_section_planner, "writer": stubs.writer, "verify": stubs.verify}
     if spy is not None:
         nodes["search"] = spy
     checkpointer = checkpointer or InMemorySaver(serde=checkpoint_serde())
@@ -223,7 +224,8 @@ def test_approval_requires_a_checkpointer():
 def test_checkpointer_alone_does_not_pause():
     """Approval is opt-in: a checkpointer only adds persistence (review #1)."""
     graph = build_research_graph(
-        {"planner": three_section_planner, "writer": stubs.writer}, checkpointer=InMemorySaver()
+        {"planner": three_section_planner, "writer": stubs.writer, "verify": stubs.verify},
+        checkpointer=InMemorySaver(),
     )
     result = graph.invoke(new_research_state("EVs"), thread_config("t1"))
     assert "__interrupt__" not in result
@@ -233,7 +235,8 @@ def test_checkpointer_alone_does_not_pause():
 
 def test_run_research_completes_with_a_checkpointer():
     graph = build_research_graph(
-        {"planner": three_section_planner, "writer": stubs.writer}, checkpointer=InMemorySaver()
+        {"planner": three_section_planner, "writer": stubs.writer, "verify": stubs.verify},
+        checkpointer=InMemorySaver(),
     )
     result = run_research("EVs", thread_id="t1", graph=graph)
     assert list(result["sections"]) == PLANNED_IDS
