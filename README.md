@@ -10,7 +10,7 @@ A multi-agent research and insights platform: give it a topic and it plans, sear
 | `agents/` | LangGraph agents (research/report agent, analysis agent)              |
 | `tools/`  | Agent tools: web search, page fetching, content extraction            |
 | `kb/`     | Knowledge base: chunking, embeddings, vector store, RAG chatbot       |
-| `api/`    | Backend API                                                           |
+| `api/`    | FastAPI backend: start a research run, poll its status and report     |
 | `ui/`     | User interface                                                        |
 | `eval/`   | Evaluation: test topics, metrics, version comparison                  |
 | `tests/`  | Unit tests                                                            |
@@ -42,6 +42,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `TAVILY_API_KEY`    | –                         | Tavily key; Tavily is skipped when empty     |
+| `CHECKPOINT_DB`     | `data/checkpoints.sqlite` | SQLite file for paused/resumable runs (relative to project root) |
 | `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
@@ -72,6 +73,68 @@ sources = [r.to_source() for r in results]        # -> core.models.Source
 ```
 
 Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, quota, bad key, network error, timeout) or returns nothing, DuckDuckGo (`ddgs`) is used automatically (a failure is logged as a warning, an empty result at info level). Each provider gets at most `SEARCH_TIMEOUT` seconds. `SearchError` is raised only if every provider fails. With no `TAVILY_API_KEY`, search runs on DuckDuckGo alone.
+
+## Run the API
+
+```bash
+uv run uvicorn api.main:app --reload    # serves on http://127.0.0.1:8000
+```
+
+Run it with a **single worker** and keep it on **localhost**. Runs are stored in the SQLite checkpoint file (`CHECKPOINT_DB`, default `data/checkpoints.sqlite`), so a run waiting for outline approval survives a restart; a run that was executing when the server stopped shows as `failed`. There is no authentication yet: anyone who can reach the port can start runs (each one spends LLM and search quota) and read any run, so keep uvicorn's default `127.0.0.1` bind and do not expose it publicly.
+
+**1. Start a run.** The request waits while the planner builds the outline, then the run pauses for your approval (T017):
+
+```bash
+curl -i -X POST http://127.0.0.1:8000/research \
+  -H "Content-Type: application/json" \
+  -d '{"topic": "electric two-wheelers India policy"}'
+# 202 Accepted
+# location: /research/<thread_id>
+# {"thread_id": "<thread_id>", "status": "awaiting_approval", "outline": {...}}
+```
+
+**2. Approve or edit the outline.** The run then continues in the background (search → read → write → verify):
+
+```bash
+curl -i -X POST http://127.0.0.1:8000/research/<thread_id>/outline \
+  -H "Content-Type: application/json" -d '{"decision": "approve"}'
+# or replace the outline (sections can be added, removed, renamed or reordered):
+#   -d '{"decision": "edit", "sections": [{"title": "Market"}, {"title": "Policy", "subtopics": ["FAME-II"]}]}'
+# 202 Accepted
+# {"thread_id": "<thread_id>", "status": "running"}
+```
+
+**3. Poll the run** until `status` is `completed` or `failed`:
+
+```bash
+curl http://127.0.0.1:8000/research/<thread_id>
+# {"thread_id": "...", "status": "completed", "topic": "...", "outline": {...},
+#  "report": {...}, "version": 1, "errors": [], "error": null}
+```
+
+`status` is read from the run's checkpoint and is one of:
+
+| Status              | Meaning                                                            |
+|---------------------|--------------------------------------------------------------------|
+| `awaiting_approval` | The outline is ready and waits for step 2; nothing runs until then. `report` lists the planned sections, with no claims |
+| `running`           | Search, reading, writing and verification are in progress          |
+| `completed`         | The run finished; `report` holds the report                        |
+| `failed`            | The run raised an error, or stopped when the server did; `error` explains briefly (details are in the server log) and `outline` is kept |
+
+The report is checked for citation integrity before it is returned: if a claim cites a source the report does not hold, `report` is `null` and `error` says so (status and outline are still returned; the details are in the server log). `GET /health` returns `{"status": "ok"}`.
+
+At most 8 runs can execute at once (`MAX_ACTIVE_RUNS` in `api/runs.py`): a run counts while its planner runs (step 1) and from its outline decision until it finishes (step 2). Runs waiting for approval don't count. Beyond the cap, steps 1 and 2 return `429`.
+
+Error responses:
+
+| Code  | When                                                                   |
+|-------|------------------------------------------------------------------------|
+| `404` | Unknown `thread_id` (GET or outline decision)                          |
+| `409` | Outline decision for a run that is not waiting for one (already approved, running or finished) |
+| `422` | Invalid body: for step 1 a missing, non-string, blank or > 500-character `topic`; for step 2 an unknown `decision`, `edit` without sections, `approve` with sections; unknown fields in either |
+| `429` | 8 runs are already executing; try again later                         |
+| `502` | The planner returned an unusable outline after its retries, or the LLM provider failed (network, rate limit...); fixed message, details in the server log |
+| `503` | A required API key is missing (e.g. `GROQ_API_KEY`); the message names the variable |
 
 ## Contributing
 

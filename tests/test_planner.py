@@ -224,7 +224,8 @@ def test_missing_api_key_fails_clearly():
 
 def test_node_writes_outline_and_planned_sections():
     update = make_planner_node(FakeLLM(plan(4)))(new_research_state("EVs"))
-    assert set(update) == {"outline", "sections"}
+    assert set(update) == {"outline", "sections", "section_sources"}
+    assert isinstance(update["section_sources"], Overwrite) and update["section_sources"].value == {}
     assert isinstance(update["sections"], Overwrite)
     sections = update["sections"].value
     assert list(sections) == [s.id for s in update["outline"].sections]
@@ -291,7 +292,9 @@ def test_config_error_is_not_retried():
 
 def test_replanning_drops_old_sections():
     llm = FakeLLM(plan(6), plan(4, tag="b"))
-    graph = build_research_graph({"planner": make_planner_node(llm)}, checkpointer=InMemorySaver())
+    graph = build_research_graph(
+        {"planner": make_planner_node(llm)}, checkpointer=InMemorySaver()
+    )
     config = {"configurable": {"thread_id": "1"}}
     graph.invoke(new_research_state("topic A"), config)
     result = graph.invoke(new_research_state("topic B"), config)

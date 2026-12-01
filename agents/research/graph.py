@@ -1,4 +1,4 @@
-"""Research graph skeleton: planner -> search -> reader -> writer -> verify.
+"""Research graph: planner -> [approve_outline] -> search -> reader -> writer -> verify.
 
     from agents.research.graph import build_research_graph
     from agents.research.state import new_research_state
@@ -8,9 +8,18 @@
     graph = build_research_graph()               # or build and invoke it yourself
     result = graph.invoke(new_research_state("EVs in India"))
 
-The planner is real (T007); the other nodes are still stubs from
-agents/research/stubs.py until their tickets land. Pass `nodes=` to override any
-node, e.g. `{"planner": stubs.planner}` to run without an LLM.
+The planner (T007), search (T008), reader (T009) and writer (T010) nodes are
+real; verify is still a stub from agents/research/stubs.py until its ticket
+lands. Pass `nodes=` to override any node, e.g. `{"planner": stubs.planner,
+"search": stubs.search, "writer": stubs.writer}` to run without an LLM or network.
+
+With `outline_approval=True` (opt-in; it needs a checkpointer), the run pauses after
+the planner for outline approval (T017, see agents/research/approval.py) and
+resumes on the same thread_id:
+
+    graph = build_research_graph(checkpointer=get_checkpointer(), outline_approval=True)
+    start_research(graph, "EVs in India", thread_id="run-1")      # pauses
+    submit_outline_decision(graph, "run-1")                        # approve and continue
 """
 
 import uuid
@@ -22,21 +31,27 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from agents.research import stubs
+from agents.research.approval import approve_outline
 from agents.research.planner import PlannerError, planner
+from agents.research.reader import reader
+from agents.research.search import search
 from agents.research.state import ResearchState, new_research_state
+from agents.research.writer import writer
 from core.tracing import run_config
 
 # Nodes take the state and may also take LangGraph's RunnableConfig (e.g. to inject an LLM).
 NodeFn = Callable[..., dict[str, Any]]
 
-# Execution order of the main path.
+APPROVAL_NODE = "approve_outline"
+
+# Execution order of the main path (overridable nodes; approval is inserted after the planner).
 NODE_ORDER: tuple[str, ...] = ("planner", "search", "reader", "writer", "verify")
 
 DEFAULT_NODES: dict[str, NodeFn] = {
     "planner": planner,
-    "search": stubs.search,
-    "reader": stubs.reader,
-    "writer": stubs.writer,
+    "search": search,
+    "reader": reader,
+    "writer": writer,
     "verify": stubs.verify,
 }
 
@@ -60,17 +75,23 @@ def build_research_graph(
     *,
     retry_policies: Mapping[str, RetryPolicy] | None = None,
     checkpointer: Any = None,
+    outline_approval: bool = False,
 ):
     """Compile the research graph.
 
     Args:
         nodes: Overrides for any of NODE_ORDER; the rest use DEFAULT_NODES.
         retry_policies: Per-node LangGraph retry policies, merged over DEFAULT_RETRY_POLICIES.
-        checkpointer: LangGraph checkpointer (needed later for interrupts / HITL).
+        checkpointer: LangGraph checkpointer (persistence; required for outline approval).
+        outline_approval: Pause after the planner for the user to approve or edit
+            the outline. Off by default: a checkpointer alone only adds persistence.
 
     Raises:
-        ValueError: `nodes` or `retry_policies` names a node not in NODE_ORDER.
+        ValueError: `nodes` or `retry_policies` names a node not in NODE_ORDER, or
+            `outline_approval=True` without a checkpointer.
     """
+    if outline_approval and checkpointer is None:
+        raise ValueError("outline_approval needs a checkpointer to pause and resume the run")
     overrides = dict(nodes or {})
     retry_policies = dict(retry_policies or {})
     _check_node_names("nodes", overrides)
@@ -81,10 +102,15 @@ def build_research_graph(
     builder = StateGraph(ResearchState)
     for name in NODE_ORDER:
         builder.add_node(name, resolved[name], retry_policy=retry_policies.get(name))
-    builder.add_edge(START, NODE_ORDER[0])
-    for current, nxt in pairwise(NODE_ORDER):
+    path = list(NODE_ORDER)
+    if outline_approval:
+        builder.add_node(APPROVAL_NODE, approve_outline)
+        path.insert(path.index("planner") + 1, APPROVAL_NODE)
+
+    builder.add_edge(START, path[0])
+    for current, nxt in pairwise(path):
         builder.add_edge(current, nxt)
-    builder.add_edge(NODE_ORDER[-1], END)
+    builder.add_edge(path[-1], END)
     return builder.compile(checkpointer=checkpointer)
 
 
@@ -95,8 +121,18 @@ def run_research(topic: str, *, thread_id: str | None = None, graph: Any = None)
         topic: The research topic.
         thread_id: Thread to tag (and resume, with a checkpointer). Defaults to a new UUID.
         graph: A compiled graph to run instead of `build_research_graph()`.
+
+    Raises:
+        RuntimeError: The graph paused (built with `outline_approval=True`). Drive
+            such runs with `start_research` / `submit_outline_decision` instead.
     """
     state = new_research_state(topic)
     graph = graph or build_research_graph()
     config = run_config("research", topic=state["topic"], thread_id=thread_id or str(uuid.uuid4()))
-    return graph.invoke(state, config=config)
+    result = graph.invoke(state, config=config)
+    if "__interrupt__" in result:
+        # A paused run is not a finished report; don't let it pass as one.
+        raise RuntimeError(
+            "run paused for outline approval; use start_research/submit_outline_decision"
+        )
+    return result

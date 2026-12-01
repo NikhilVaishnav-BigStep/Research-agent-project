@@ -20,6 +20,7 @@ def test_new_research_state_sets_every_field():
         "outline": None,
         "sections": {},
         "sources": {},
+        "section_sources": {},
         "feedback": [],
         "version": 0,
         "errors": [],

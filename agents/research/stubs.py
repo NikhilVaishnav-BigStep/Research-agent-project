@@ -22,7 +22,11 @@ def planner(state: ResearchState) -> dict[str, Any]:
         topic=state["topic"],
         sections=[OutlineSection(title="Overview", description=f"Overview of {state['topic']}.")],
     )
-    return {"outline": outline, "sections": Overwrite(outline.to_sections())}
+    return {
+        "outline": outline,
+        "sections": Overwrite(outline.to_sections()),
+        "section_sources": Overwrite({}),
+    }
 
 
 def search(state: ResearchState) -> dict[str, Any]:

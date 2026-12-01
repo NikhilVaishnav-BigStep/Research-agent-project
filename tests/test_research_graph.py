@@ -20,7 +20,8 @@ from agents.research.state import (
 from core.models import Claim, Section, SectionStatus, Source
 
 
-NO_LLM = {"planner": stubs.planner}  # the default planner calls a real LLM
+# The real planner and writer call an LLM, and search the web.
+NO_LLM = {"planner": stubs.planner, "search": stubs.search, "writer": stubs.writer}
 
 
 def two_section_planner(state):
@@ -88,14 +89,18 @@ def test_nodes_may_take_a_config_argument():
         seen.append(config["configurable"]["thread_id"])
         return {}
 
-    graph = build_research_graph({**NO_LLM, "search": search}, checkpointer=InMemorySaver())
+    graph = build_research_graph(
+        {**NO_LLM, "search": search}, checkpointer=InMemorySaver()
+    )
     graph.invoke(new_research_state("t"), {"configurable": {"thread_id": "abc"}})
     assert seen == ["abc"]
 
 
 def test_one_section_can_be_updated_on_its_own():
     """On a saved thread, updating one section leaves the others unchanged."""
-    graph = build_research_graph({"planner": two_section_planner}, checkpointer=InMemorySaver())
+    graph = build_research_graph(
+        {"planner": two_section_planner}, checkpointer=InMemorySaver()
+    )
     config = {"configurable": {"thread_id": "t1"}}
     before = graph.invoke(new_research_state("EVs"), config)
 
@@ -110,12 +115,16 @@ def test_one_section_can_be_updated_on_its_own():
 
 
 def test_replanning_replaces_old_sections():
-    graph = build_research_graph({"planner": two_section_planner}, checkpointer=InMemorySaver())
+    graph = build_research_graph(
+        {"planner": two_section_planner}, checkpointer=InMemorySaver()
+    )
     config = {"configurable": {"thread_id": "t1"}}
     graph.invoke(new_research_state("EVs"), config)
 
     # The stub planner writes sections with Overwrite: no stale sections survive.
-    replanned = build_research_graph(NO_LLM, checkpointer=graph.checkpointer).invoke(
+    replanned = build_research_graph(
+        NO_LLM, checkpointer=graph.checkpointer
+    ).invoke(
         new_research_state("EVs"), config
     )
     assert list(replanned["sections"]) == ["overview"]
@@ -188,7 +197,9 @@ def test_checkpointed_run_with_sources_round_trips():
         return {"sources": {source.id: source}}
 
     checkpointer = InMemorySaver(serde=checkpoint_serde())
-    graph = build_research_graph({**NO_LLM, "search": search}, checkpointer=checkpointer)
+    graph = build_research_graph(
+        {**NO_LLM, "search": search}, checkpointer=checkpointer
+    )
     config = {"configurable": {"thread_id": "t1"}}
     graph.invoke(new_research_state("EVs"), config)
     saved = graph.get_state(config).values
