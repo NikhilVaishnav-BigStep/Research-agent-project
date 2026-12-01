@@ -12,17 +12,20 @@ error or an unreachable API, is raised as `ApiError` with a message that can be 
 to the user as is.
 """
 
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from api.schemas import DecisionResponse, ErrorResponse, RunResponse, StartResponse
 from core.config import get_settings
 
 # Starting a run waits for the planner's LLM call, so allow well over a normal request.
 TIMEOUT = httpx.Timeout(10.0, read=180.0)
+UNEXPECTED_RESPONSE = "The API sent a response the UI does not understand. Is API_URL pointing at the ResearchPilot API?"
+
+M = TypeVar("M", bound=BaseModel)
 
 
 class ApiError(Exception):
@@ -54,13 +57,20 @@ class ResearchClient:
         self.base_url = (base_url or get_settings().api_url).rstrip("/")
         self._http = http
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    def _request(self, model: type[M], method: str, path: str, **kwargs: Any) -> M:
+        """Send the request and parse a success body into `model`; every failure is an ApiError."""
         try:
             if self._http is not None:
                 response = self._http.request(method, path, **kwargs)
             else:
                 with httpx.Client(base_url=self.base_url, timeout=TIMEOUT) as http:
                     response = http.request(method, path, **kwargs)
+        except httpx.TimeoutException as exc:
+            # The API may still be working (e.g. a slow planner): the run can exist.
+            raise ApiError(
+                f"The API at {self.base_url} did not answer in time. It may still be working; "
+                "check again in a moment."
+            ) from exc
         except httpx.HTTPError as exc:
             raise ApiError(
                 f"Cannot reach the API at {self.base_url}. Is it running? "
@@ -68,20 +78,23 @@ class ResearchClient:
             ) from exc
         if response.status_code >= 400:
             raise _error(response)
-        return response.json()
+        try:
+            return model.model_validate(response.json())
+        except (ValueError, ValidationError) as exc:  # ValueError covers a non-JSON body
+            raise ApiError(UNEXPECTED_RESPONSE, response.status_code) from exc
 
     def start(self, topic: str) -> StartResponse:
         """Plan a report on `topic`; the run then waits for outline approval."""
-        return StartResponse.model_validate(self._request("POST", "/research", json={"topic": topic}))
+        return self._request(StartResponse, "POST", "/research", json={"topic": topic})
 
     def approve(self, thread_id: str) -> DecisionResponse:
         """Approve the planned outline; the run continues in the background."""
-        data = self._request("POST", f"/research/{_quote(thread_id)}/outline", json={"decision": "approve"})
-        return DecisionResponse.model_validate(data)
+        path = f"/research/{_quote(thread_id)}/outline"
+        return self._request(DecisionResponse, "POST", path, json={"decision": "approve"})
 
     def get(self, thread_id: str) -> RunResponse:
         """Status, outline and report of a run."""
-        return RunResponse.model_validate(self._request("GET", f"/research/{_quote(thread_id)}"))
+        return self._request(RunResponse, "GET", f"/research/{_quote(thread_id)}")
 
 
 def get_client() -> ResearchClient:

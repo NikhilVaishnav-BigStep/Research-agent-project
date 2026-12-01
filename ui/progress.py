@@ -1,35 +1,72 @@
-"""Turn a run's status into a progress bar value and label for the UI.
+"""What a run means for the UI: its outcome, its verified report, and a progress bar.
 
-    from ui.progress import progress
+    from ui.progress import outcome, progress, verified_report
 
-    value, label = progress(client.get(thread_id))   # e.g. (0.55, "Researching: 2 of 4 sections written")
+    outcome(run)          # "awaiting_approval" | "running" | "ready" | "empty" | "failed"
+    verified_report(run)  # Report with only VERIFIED sections that have claims, or None
+    progress(run)         # (0.55, "Researching: 2 of 4 sections verified ...")
 
-Progress while running = sections in the report that already have claims (written and
-verified) out of the sections in the approved outline.
+Only sections that passed verification (`VERIFIED` with claims, as `compile_report`
+keeps them) count as written: a section verify left `DRAFTED` is unchecked and is
+never shown. A run the API reports as `completed` is only `ready` when it has no
+`error` (e.g. INTEGRITY_FAILED) and at least one verified section; with no error and
+nothing verified it is `empty`.
 """
 
-from api.schemas import RunResponse
+from typing import Literal
 
-# Where the bar sits once the outline is approved, before any section is written.
+from api.schemas import RunResponse
+from core.models import Report, Section, SectionStatus
+
+Outcome = Literal["awaiting_approval", "running", "ready", "empty", "failed"]
+
+# Where the bar sits once the outline is approved, before any section is verified.
 STARTED = 0.1
 
 
+def verified_sections(run: RunResponse) -> list[Section]:
+    """Sections that passed verification and have claims, in report order."""
+    if run.report is None:
+        return []
+    return [s for s in run.report.sections if s.status == SectionStatus.VERIFIED and s.claims]
+
+
+def verified_report(run: RunResponse) -> Report | None:
+    """The run's report cut down to its verified sections, or None if there are none."""
+    sections = verified_sections(run)
+    if run.report is None or not sections:
+        return None
+    # A subset of a valid report's sections: its citations are still held by `sources`.
+    return run.report.model_copy(update={"sections": sections})
+
+
 def sections_done(run: RunResponse) -> tuple[int, int]:
-    """(sections with written claims, sections planned in the outline)."""
+    """(verified sections, sections planned in the outline)."""
     total = len(run.outline.sections) if run.outline else 0
-    done = sum(1 for section in run.report.sections if section.claims) if run.report else 0
-    return min(done, total), total
+    return min(len(verified_sections(run)), total), total
+
+
+def outcome(run: RunResponse) -> Outcome:
+    """The run's state as the UI shows it (see module docstring)."""
+    if run.status in ("awaiting_approval", "running"):
+        return run.status
+    if run.status == "failed" or run.error is not None:
+        return "failed"
+    return "ready" if verified_sections(run) else "empty"
 
 
 def progress(run: RunResponse) -> tuple[float, str]:
     """(value 0-1, label) for `st.progress`."""
     done, total = sections_done(run)
-    if run.status == "awaiting_approval":
+    state = outcome(run)
+    if state == "awaiting_approval":
         return 0.0, "Outline ready: review it and approve to start the research."
-    if run.status == "completed":
-        return 1.0, f"Done: {done} of {total} sections written."
+    if state == "ready":
+        return 1.0, f"Done: {done} of {total} sections verified."
+    if state == "empty":
+        return 1.0, f"Finished, but none of the {total} sections passed verification."
     share = STARTED + (1 - STARTED) * done / total if total else STARTED
-    if run.status == "failed":
+    if state == "failed":
         reason = run.error.message if run.error else "unknown error"
         return share, f"Failed after {done} of {total} sections: {reason}"
-    return share, f"Researching: {done} of {total} sections written (searching, reading, writing, verifying)."
+    return share, f"Researching: {done} of {total} sections verified (searching, reading, writing, verifying)."

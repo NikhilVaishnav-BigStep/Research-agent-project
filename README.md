@@ -210,7 +210,7 @@ uv run uvicorn api.main:app        # API on http://127.0.0.1:8000
 uv run streamlit run ui/app.py     # UI on http://localhost:8501
 ```
 
-The UI finds the API through `API_URL` and needs no LLM or search keys itself. Pages:
+The UI finds the API through `API_URL` and needs no LLM or search keys itself. Run it from the project root so Streamlit reads `.streamlit/config.toml`, which keeps it on **localhost only** (`server.address = 127.0.0.1`; the API behind it has no authentication) and turns off usage statistics. Reports show only sections that passed verification. Pages:
 
 | Page       | What it does                                                                 |
 |------------|------------------------------------------------------------------------------|

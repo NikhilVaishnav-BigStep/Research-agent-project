@@ -6,7 +6,7 @@ import streamlit as st
 
 from core.markdown import escape_markdown
 from ui import client as api
-from ui.progress import progress
+from ui.progress import outcome, progress, sections_done
 
 POLL_SECONDS = 2  # how often a running run is re-checked
 
@@ -41,7 +41,10 @@ if not thread_id:
 try:
     run = client.get(thread_id)
 except api.ApiError as exc:
+    # E.g. the API restarted mid-run: the run ID is kept, so the user can check again.
     st.error(str(exc))
+    st.caption(f"Run ID: `{thread_id}`")
+    st.button("Refresh", key="refresh")  # clicking reruns the page, which polls again
     st.stop()
 
 st.subheader(escape_markdown(run.topic))
@@ -64,7 +67,8 @@ if run.errors:
         for record in run.errors:
             st.text(f"{record.node}: {record.message}")
 
-if run.status == "awaiting_approval":
+state = outcome(run)
+if state == "awaiting_approval":
     if st.button("Approve outline and start research", type="primary", key="approve"):
         try:
             client.approve(thread_id)
@@ -72,10 +76,13 @@ if run.status == "awaiting_approval":
             st.error(str(exc))
         else:
             st.rerun()
-elif run.status == "running":
+elif state == "running":
     time.sleep(POLL_SECONDS)
     st.rerun()
-elif run.status == "completed":
-    st.success("The report is ready. Open the **Report** page in the sidebar.")
+elif state == "ready":
+    done, total = sections_done(run)
+    st.success(f"The report is ready ({done} of {total} sections verified). Open the **Report** page in the sidebar.")
+elif state == "empty":
+    st.warning("The run finished, but no section passed verification, so there is no report. See the run notes.")
 else:
     st.error(run.error.message if run.error else "The run failed.")
