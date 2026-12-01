@@ -26,8 +26,13 @@ from api.main import NOT_FOUND, PLANNER_ERROR, PROVIDER_ERROR, TOO_MANY_RUNS, cr
 from api.runs import INTEGRITY_ERROR, RUN_FAILED, RUN_STOPPED, ResearchRuns
 from core.models import Claim, SectionStatus, Source
 
-# Stub planner, search and reader: the defaults call an LLM / the web.
-NO_LLM = {"planner": stubs.planner, "search": stubs.search, "reader": stubs.reader}
+# Stub planner, search, reader and writer: the defaults call an LLM / the web.
+NO_LLM = {
+    "planner": stubs.planner,
+    "search": stubs.search,
+    "reader": stubs.reader,
+    "writer": stubs.writer,
+}
 
 # The default planner policy without the backoff wait.
 FAST_RETRY = {"planner": DEFAULT_RETRY_POLICIES["planner"]._replace(initial_interval=0, jitter=False)}
