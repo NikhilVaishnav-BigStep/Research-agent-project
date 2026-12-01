@@ -229,6 +229,8 @@ class FakeClient:
         self.status = status
         self.run: RunResponse | None = None  # when set, `get` returns exactly this
         self.get_error: ApiError | None = None  # when set, `get` raises it
+        self.known = {"t-1"}  # run IDs `get` answers for
+        self.fetched: list[str] = []
         self.started: list[str] = []
         self.approved: list[str] = []
 
@@ -243,11 +245,12 @@ class FakeClient:
         return DecisionResponse(thread_id=thread_id, status="running")
 
     def get(self, thread_id):
+        self.fetched.append(thread_id)
         if self.get_error is not None:
             raise self.get_error
         if self.run is not None:
             return self.run
-        if self.status is None or thread_id != "t-1":
+        if self.status is None or thread_id not in self.known:
             raise ApiError("research run not found", 404)
         written = 2 if self.status == "completed" else 0
         notes = [ErrorRecord(node="reader", message="[S9] timeout")]
@@ -393,6 +396,41 @@ def test_report_page_never_replaces_the_research_run(fake):
     assert "research run not found" in [e.value for e in at.error]
     assert at.session_state["thread_id"] == "t-1"
     assert at.session_state["report_thread_id"] == "t-1"  # only the last run the API confirmed
+
+
+def test_report_page_follows_a_new_research_run(fake):
+    """Re-review: after viewing run A, starting run B on the Research page must make the
+    Report page show B, not A (reproduces the reviewer's AppTest case)."""
+    fake.status, fake.known = "completed", {"run-A", "run-B"}
+    at = AppTest.from_file(str(UI / "views" / "report.py"))
+    at.session_state["thread_id"] = "run-A"
+    at.run()  # Report page opens run A
+    assert at.session_state["report_thread_id"] == "run-A"
+
+    at.session_state["thread_id"] = "run-B"  # a new run is started on the Research page
+    at.run()
+    assert fake.fetched[-1] == "run-B" and at.text_input[0].value == "run-B"
+    assert at.session_state["report_thread_id"] == "run-B"
+
+
+def test_report_page_follows_research_run_even_without_a_record_of_when_it_was_chosen(fake):
+    fake.status, fake.known = "completed", {"run-A", "run-B"}
+    at = AppTest.from_file(str(UI / "views" / "report.py"))
+    at.session_state["report_thread_id"] = "run-A"
+    at.session_state["thread_id"] = "run-B"
+    at.run()
+    assert fake.fetched == ["run-B"] and at.text_input[0].value == "run-B"
+
+
+def test_report_page_keeps_an_earlier_run_opened_on_purpose(fake):
+    fake.status, fake.known = "completed", {"run-A", "run-B"}
+    at = AppTest.from_file(str(UI / "views" / "report.py"))
+    at.session_state["thread_id"] = "run-B"  # Research follows B
+    at.run()
+    at.text_input[0].input("run-A").run()  # the user opens an earlier run
+    at.run()  # e.g. navigating back to the page: still A, Research still on B
+    assert fake.fetched[-1] == "run-A" and at.text_input[0].value == "run-A"
+    assert at.session_state["thread_id"] == "run-B"
 
 
 # --- Streamlit config --------------------------------------------------------------

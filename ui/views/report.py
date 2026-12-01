@@ -3,7 +3,9 @@
 Only sections that passed verification are shown (see `ui.progress.verified_report`);
 the download is offered only once the run is ready. The run viewed here is kept under
 its own key (`report_thread_id`), stored only after the API confirms it exists, so a
-typo never replaces the run being followed on the Research page (`thread_id`).
+typo never replaces the run being followed on the Research page (`thread_id`). It is
+remembered together with the Research run of that moment (`report_research_id`): when
+a new run is started on the Research page, this page switches to it.
 """
 
 import streamlit as st
@@ -16,9 +18,17 @@ st.title("Report")
 
 client = api.get_client()
 
+research_id = st.session_state.get("thread_id", "")
+# A run opened here stays open only while the Research page follows the same run it
+# followed then; once a new run is started there, this page shows the new run.
+if st.session_state.get("report_research_id") == research_id and st.session_state.get("report_thread_id"):
+    default_id = st.session_state["report_thread_id"]
+else:
+    default_id = research_id
+
 thread_id = st.text_input(
     "Run ID",
-    value=st.session_state.get("report_thread_id") or st.session_state.get("thread_id", ""),
+    value=default_id,
     help="Filled in from the Research page. Paste an ID to open an earlier run.",
 ).strip()
 if not thread_id:
@@ -31,6 +41,7 @@ except api.ApiError as exc:
     st.error(str(exc))
     st.stop()
 st.session_state["report_thread_id"] = thread_id  # only a run the API knows
+st.session_state["report_research_id"] = research_id  # ...chosen while Research followed this run
 
 state = outcome(run)
 report = verified_report(run)
