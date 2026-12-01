@@ -32,7 +32,9 @@ Failures: a malformed LLM answer (including a missing verdict for a cited source
 or a provider error for one section is logged and leaves that section `DRAFTED`,
 so the next run retries it; `compile_report` only shows `VERIFIED` sections, so an
 unchecked section never reaches the report. If every section that needed the LLM
-failed (malformed or provider error), the first error is raised. Programming errors
+failed (malformed or provider error), the first error is raised; sections being
+re-checked after a verify-loop rewrite (T015) don't count, since the rewrite gate
+restores their earlier verified claims (agents/research/rewrite.py). Programming errors
 always propagate. `ConfigError` is raised before any call.
 
 Sections are checked in parallel on a `ContextThreadPoolExecutor`, so the LLM calls
@@ -327,8 +329,13 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
         with ContextThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
             results = list(pool.map(run, jobs))
 
-        failures = [r for r in results if isinstance(r, Exception)]
-        if failures and len(failures) == sum(needs_llm(s) for s in jobs):
+        # Sections rewritten by the verify loop (T015) already had a verified version,
+        # which the rewrite gate restores if their re-check fails, so only first checks
+        # count towards "nothing could be checked".
+        rewritten = {sid for sid, r in (state.get("rewrites") or {}).items() if not r.pending}
+        first = [(s, r) for s, r in zip(jobs, results, strict=True) if s.id not in rewritten]
+        failures = [r for _, r in first if isinstance(r, Exception)]
+        if failures and len(failures) == sum(needs_llm(s) for s, _ in first):
             raise failures[0]  # nothing could be checked: fail loudly
 
         errors: list[ErrorRecord] = []
