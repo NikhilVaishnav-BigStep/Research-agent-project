@@ -67,3 +67,83 @@ def test_uses_get_settings_by_default(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
     assert isinstance(get_llm(), ChatGoogleGenerativeAI)
+
+
+# ---------------------------------------------------------------- rate-limit retries (T022)
+
+
+def test_llm_max_retries_setting_reaches_both_providers(settings):
+    tuned = settings.model_copy(update={"llm_max_retries": 4})
+    assert get_llm("groq", settings=tuned).max_retries == 4
+    # Gemini counts attempts including the first call.
+    assert get_llm("gemini", settings=tuned).max_retries == 5
+
+
+def test_default_llm_max_retries(settings):
+    assert settings.llm_max_retries == 5
+    assert get_llm("groq", settings=settings).max_retries == 5
+
+
+def test_zero_retries_means_one_attempt_on_gemini(settings):
+    # Gemini's own 0 would mean "use the default of 5 attempts".
+    assert get_llm("gemini", max_retries=0, settings=settings).max_retries == 1
+
+
+def test_groq_backs_off_on_429_then_succeeds(settings, monkeypatch):
+    """A real ChatGroq against a fake transport: two 429s, then an answer."""
+    import time
+
+    import httpx
+
+    answers = [
+        httpx.Response(429, headers={"retry-after": "2"}, json={"error": {"message": "rate limited"}}),
+        httpx.Response(429, json={"error": {"message": "rate limited"}}),
+        httpx.Response(
+            200,
+            json={
+                "id": "c1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "groq-model",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        ),
+    ]
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return answers[len(calls) - 1]
+
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)  # the Groq SDK's backoff wait
+    llm = get_llm("groq", settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    assert llm.invoke("hello").content == "hi"
+    assert len(calls) == 3
+    assert sleeps[0] == 2  # the provider's Retry-After is honoured
+    assert 0 < sleeps[1] <= 8  # then the SDK's own exponential backoff
+
+
+def test_groq_gives_up_after_max_retries(settings, monkeypatch):
+    import time
+
+    import httpx
+    from groq import RateLimitError
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    llm = get_llm(
+        "groq", max_retries=2, settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    with pytest.raises(RateLimitError):
+        llm.invoke("hello")
+    assert len(calls) == 3

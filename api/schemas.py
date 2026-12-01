@@ -7,6 +7,9 @@
 Responses reuse the domain models (`Outline`, `Report`, `ErrorRecord`) so the API
 returns exactly what the graph produced; `Report` re-checks citation integrity. The
 outline-decision body is T017's `OutlineDecision` (agents/research/approval.py).
+
+Every error response is an `ErrorResponse` (see api/errors.py), and a failed run's
+`RunResponse.error` is the same `ErrorDetail`.
 """
 
 from typing import Literal
@@ -18,6 +21,49 @@ from core.models import Report
 
 # awaiting_approval: paused after the planner (T017) until POST /research/{id}/outline.
 RunStatus = Literal["awaiting_approval", "running", "completed", "failed"]
+
+# Error codes of the common error format: HTTP errors (api/errors.py) and run errors
+# (`RunResponse.error`: RUN_FAILED, RUN_STOPPED, INTEGRITY_FAILED).
+ErrorCode = Literal[
+    "VALIDATION_ERROR",
+    "NOT_FOUND",
+    "METHOD_NOT_ALLOWED",
+    "RUN_CONFLICT",
+    "TOO_MANY_RUNS",
+    "PLANNER_ERROR",
+    "PROVIDER_ERROR",
+    "PROVIDER_RATE_LIMITED",
+    "CONFIG_ERROR",
+    "INTERNAL_ERROR",
+    "HTTP_ERROR",
+    "RUN_FAILED",
+    "RUN_STOPPED",
+    "INTEGRITY_FAILED",
+]
+
+
+class FieldError(BaseModel):
+    """Where a request failed validation (pydantic's `loc`) and why. Never the input."""
+
+    loc: list[str | int]
+    message: str
+
+
+class ErrorDetail(BaseModel):
+    """A machine-readable `code` plus a short message that is safe to show."""
+
+    model_config = ConfigDict(frozen=True)
+
+    code: ErrorCode
+    message: str
+    # Only on 422, and left out of the body otherwise.
+    fields: list[FieldError] | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class ErrorResponse(BaseModel):
+    """The body of every error response: `{"error": {"code": ..., "message": ...}}`."""
+
+    error: ErrorDetail
 
 
 class ResearchRequest(BaseModel):
@@ -54,4 +100,4 @@ class RunResponse(BaseModel):
     report: Report | None
     version: int
     errors: list[ErrorRecord]
-    error: str | None = None
+    error: ErrorDetail | None = None

@@ -19,12 +19,18 @@ Only provider/network failures trigger fallback: adapters translate their librar
 errors into `SearchProviderError`, and `OSError` covers connection errors and timeouts.
 Any other exception is a bug and propagates.
 
+Rate limits: a provider that answers 429 (`SearchRateLimitError`) is retried up to
+`SEARCH_MAX_RETRIES` times with exponential backoff (core/retry.py) before the next
+provider is tried. Other failures move on at once.
+
 To add a provider: add its name to `SearchProviderName` (and any settings) in
 core/config.py, write a class with `name` and `search(query, k)` that raises
-`SearchProviderError` for its library's failures, and register a builder in `_BUILDERS`.
+`SearchRateLimitError` for a rate limit and `SearchProviderError` for its library's
+other failures, and register a builder in `_BUILDERS`.
 """
 
 import logging
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from functools import lru_cache
@@ -34,6 +40,7 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
 from core.config import ConfigError, SearchProviderName, Settings, get_settings
 from core.models import Source, normalize_url
+from core.retry import call_with_backoff
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +54,13 @@ DDGS_BACKEND = "wikipedia,mojeek,yahoo,startpage,brave,duckduckgo"
 # Message ddgs raises when the engines answered but found nothing (it never returns []).
 DDGS_NO_RESULTS = "No results found."
 
+# Backoff between retries of a rate-limited provider: waits grow from ~1s, at most 8s.
+SEARCH_BACKOFF_BASE = 1.0
+SEARCH_BACKOFF_CAP = 8.0
+
+# How the chain waits between retries (looked up when a chain is built; tests replace it).
+_sleep = time.sleep
+
 
 class SearchError(RuntimeError):
     """Raised when every configured search provider failed."""
@@ -54,6 +68,10 @@ class SearchError(RuntimeError):
 
 class SearchProviderError(Exception):
     """A provider's own failure (rate limit, quota, bad key, HTTP error...). Triggers fallback."""
+
+
+class SearchRateLimitError(SearchProviderError):
+    """The provider answered 429. Retried with backoff, then falls back like any provider error."""
 
 
 # Failures that move the chain on to the next provider. OSError covers ConnectionError,
@@ -156,10 +174,11 @@ class TavilySearch:
         _check_args(query, k)
         try:
             response = self._client.search(query, max_results=min(k, TAVILY_MAX_RESULTS), timeout=self._timeout)
+        except UsageLimitExceededError as exc:  # Tavily raises it for HTTP 429 only
+            raise SearchRateLimitError(str(exc)) from exc
         except (
-            UsageLimitExceededError,  # rate limit / quota (incl. TavilyKeylessLimitError)
             InvalidAPIKeyError,
-            ForbiddenError,
+            ForbiddenError,  # 403, and 432/433 (plan or pay-as-you-go limit reached)
             BadRequestError,
             MissingAPIKeyError,
             TavilyTimeoutError,
@@ -185,13 +204,15 @@ class DuckDuckGoSearch:
 
     def search(self, query: str, k: int = 5) -> list[SearchResult]:
         from ddgs import DDGS
-        from ddgs.exceptions import DDGSException
+        from ddgs.exceptions import DDGSException, RatelimitException
 
         _check_args(query, k)
         try:
             hits = DDGS(timeout=self._timeout).text(
                 query, region=self._region, backend=self._backend, max_results=k
             )
+        except RatelimitException as exc:
+            raise SearchRateLimitError(str(exc)) from exc
         except DDGSException as exc:
             if str(exc) == DDGS_NO_RESULTS:
                 return []
@@ -203,17 +224,36 @@ class DuckDuckGoSearch:
 class FallbackSearch:
     """Try each provider in order until one returns results.
 
-    With `timeout`, each provider gets at most that many seconds before it counts as
+    With `timeout`, each provider call gets at most that many seconds before it counts as
     failed and the next one is tried. Python threads cannot be killed, so a provider that
     overruns keeps working in the background until its own client timeouts fire; its
     result is discarded.
+
+    With `max_retries`, a provider that raises `SearchRateLimitError` is called again up
+    to that many times, waiting with exponential backoff (`backoff_base`, `backoff_cap`)
+    in between; each call gets its own `timeout`. `sleep` defaults to `time.sleep`.
     """
 
-    def __init__(self, providers: Sequence[SearchProvider], timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        providers: Sequence[SearchProvider],
+        timeout: float | None = None,
+        *,
+        max_retries: int = 0,
+        backoff_base: float = SEARCH_BACKOFF_BASE,
+        backoff_cap: float = SEARCH_BACKOFF_CAP,
+        sleep: Callable[[float], None] | None = None,
+    ) -> None:
         if not providers:
             raise ValueError("FallbackSearch needs at least one provider")
+        if max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {max_retries}")
         self.providers = list(providers)
         self.timeout = timeout
+        self.max_retries = max_retries
+        self.backoff_base = backoff_base
+        self.backoff_cap = backoff_cap
+        self._sleep = sleep or _sleep
         self.name = "+".join(p.name for p in self.providers)
 
     def _call(self, provider: SearchProvider, query: str, k: int) -> list[SearchResult]:
@@ -229,6 +269,17 @@ class FallbackSearch:
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
+    def _call_with_backoff(self, provider: SearchProvider, query: str, k: int) -> list[SearchResult]:
+        return call_with_backoff(
+            lambda: self._call(provider, query, k),
+            should_retry=lambda exc: isinstance(exc, SearchRateLimitError),
+            max_retries=self.max_retries,
+            base=self.backoff_base,
+            cap=self.backoff_cap,
+            sleep=self._sleep,
+            label=f"Search provider {provider.name!r}",
+        )
+
     def search(self, query: str, k: int = 5) -> list[SearchResult]:
         """Return results from the first provider that succeeds with a non-empty list.
 
@@ -239,7 +290,7 @@ class FallbackSearch:
         errors: list[str] = []
         for provider in self.providers:
             try:
-                results = self._call(provider, query, k)
+                results = self._call_with_backoff(provider, query, k)
             except FALLBACK_ERRORS as exc:
                 errors.append(f"{provider.name}: {_describe(exc)}")
                 logger.warning(
@@ -288,7 +339,9 @@ def get_search_provider(settings: Settings | None = None) -> FallbackSearch:
             logger.warning("Skipping search provider %r: %s", name, exc)
     if not providers:
         raise ConfigError("No usable search provider configured. " + "; ".join(skipped))
-    return FallbackSearch(providers, timeout=settings.search_timeout)
+    return FallbackSearch(
+        providers, timeout=settings.search_timeout, max_retries=settings.search_max_retries
+    )
 
 
 @lru_cache
@@ -316,6 +369,7 @@ __all__ = [
     "SearchProvider",
     "SearchProviderError",
     "SearchProviderName",
+    "SearchRateLimitError",
     "SearchResult",
     "TavilySearch",
     "get_search_provider",

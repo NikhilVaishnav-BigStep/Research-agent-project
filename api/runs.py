@@ -25,6 +25,8 @@ without bound here; checkpoints are kept in the SQLite file by design (T017).
 
 Clients only ever see fixed error messages; exception details go to the log, keyed by
 thread_id, because provider errors can carry URLs, response bodies or LLM output.
+A failed run's `error` is an `ErrorDetail` (RUN_FAILED, RUN_STOPPED, INTEGRITY_FAILED);
+LangGraph keeps only a string repr of a failed task's error, so the cause is not told apart.
 """
 
 import logging
@@ -33,6 +35,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import uuid4
 
+from langchain_core.exceptions import ModelError
 from langgraph.types import StateSnapshot
 from pydantic import ValidationError
 
@@ -47,9 +50,10 @@ from agents.research.checkpoint import get_checkpointer
 from agents.research.graph import APPROVAL_NODE, NodeFn, build_research_graph
 from agents.research.planner import PlannerError
 from agents.research.state import Outline
-from api.schemas import RunResponse, RunStatus
+from api.schemas import ErrorDetail, RunResponse, RunStatus
 from core.config import ConfigError
 from core.models import Report
+from core.retry import is_rate_limit_error, retry_after_seconds
 from core.tracing import run_config
 
 logger = logging.getLogger(__name__)
@@ -61,11 +65,19 @@ MAX_ACTIVE_RUNS = 8
 
 # Top-level packages whose exceptions mean "the LLM/search provider failed" (502),
 # not a bug in our code (500). SDKs are matched by module so none has to be imported.
-PROVIDER_PACKAGES = frozenset({"groq", "google", "httpx", "openai", "anthropic", "requests"})
+# langchain_google_genai wraps Gemini's errors in its own classes.
+PROVIDER_PACKAGES = frozenset(
+    {"groq", "google", "langchain_google_genai", "httpx", "openai", "anthropic", "requests"}
+)
 
-INTEGRITY_ERROR = "report failed citation integrity; details are in the server log"
-RUN_FAILED = "run failed; details are in the server log"
-RUN_STOPPED = "run stopped before finishing (e.g. the server restarted); start a new run"
+INTEGRITY_ERROR = ErrorDetail(
+    code="INTEGRITY_FAILED", message="report failed citation integrity; details are in the server log"
+)
+RUN_FAILED = ErrorDetail(code="RUN_FAILED", message="run failed; details are in the server log")
+RUN_STOPPED = ErrorDetail(
+    code="RUN_STOPPED",
+    message="run stopped before finishing (e.g. the server restarted); start a new run",
+)
 
 
 class TooManyRunsError(RuntimeError):
@@ -74,6 +86,17 @@ class TooManyRunsError(RuntimeError):
 
 class ProviderError(RuntimeError):
     """The LLM or search provider failed while starting a run. The API answers 502."""
+
+
+class ProviderRateLimitedError(ProviderError):
+    """The provider still answered 429 after the SDK's backoff. The API answers 503.
+
+    `retry_after` is the provider's Retry-After in seconds, when it sent one.
+    """
+
+    def __init__(self, retry_after: float | None = None) -> None:
+        super().__init__("provider rate limit")
+        self.retry_after = retry_after
 
 
 class RunNotFoundError(LookupError):
@@ -85,8 +108,9 @@ class RunConflictError(RuntimeError):
 
 
 def is_provider_error(exc: BaseException) -> bool:
-    """True for network errors and exceptions raised by a provider SDK."""
-    if isinstance(exc, OSError):
+    """True for network errors and exceptions raised by a provider SDK or LangChain's
+    provider-neutral `ModelError` (rate limit, auth, 5xx...)."""
+    if isinstance(exc, (OSError, ModelError)):
         return True
     return any(cls.__module__.split(".")[0] in PROVIDER_PACKAGES for cls in type(exc).__mro__)
 
@@ -140,7 +164,8 @@ class ResearchRuns:
             TooManyRunsError: MAX_ACTIVE_RUNS runs are already executing.
             PlannerError: the LLM never returned a usable outline.
             ConfigError: a required API key is missing.
-            ProviderError: the LLM provider failed (network, rate limit, auth...).
+            ProviderRateLimitedError: the LLM provider still answered 429 after backoff.
+            ProviderError: the LLM provider failed (network, auth, 5xx...).
         """
         thread_id = str(uuid4())
         self._claim(thread_id)
@@ -160,6 +185,8 @@ class ResearchRuns:
                 type(exc).__name__,
                 exc_info=not expected,
             )
+            if not expected and is_rate_limit_error(exc):
+                raise ProviderRateLimitedError(retry_after_seconds(exc)) from exc
             if not expected and is_provider_error(exc):
                 raise ProviderError(type(exc).__name__) from exc
             raise
@@ -238,7 +265,9 @@ class ResearchRuns:
             error=error or integrity_error,
         )
 
-    def _status(self, thread_id: str, snapshot: StateSnapshot) -> tuple[RunStatus, str | None]:
+    def _status(
+        self, thread_id: str, snapshot: StateSnapshot
+    ) -> tuple[RunStatus, ErrorDetail | None]:
         with self._lock:
             if thread_id in self._active:
                 return "running", None
@@ -253,7 +282,7 @@ class ResearchRuns:
 
     def _build_report(
         self, thread_id: str, values: dict[str, Any], outline: Outline | None
-    ) -> tuple[Report | None, str | None]:
+    ) -> tuple[Report | None, ErrorDetail | None]:
         """Report with sections in outline order; (None, error) if citation integrity fails."""
         if outline is None:
             return None, None
