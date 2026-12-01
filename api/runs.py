@@ -53,7 +53,7 @@ from agents.research.state import Outline
 from api.schemas import ErrorDetail, RunResponse, RunStatus
 from core.config import ConfigError
 from core.models import Report
-from core.retry import is_rate_limit_error, retry_after_seconds
+from core.retry import is_auth_error, is_rate_limit_error, retry_after_seconds
 from core.tracing import run_config
 
 logger = logging.getLogger(__name__)
@@ -97,6 +97,14 @@ class ProviderRateLimitedError(ProviderError):
     def __init__(self, retry_after: float | None = None) -> None:
         super().__init__("provider rate limit")
         self.retry_after = retry_after
+
+
+class ProviderAuthError(ProviderError):
+    """The provider rejected the API key (401/403). Not retryable: the API answers 503
+    `CONFIG_ERROR`, since fixing it means changing the server's configuration."""
+
+    def __init__(self) -> None:
+        super().__init__("provider rejected the API key")
 
 
 class RunNotFoundError(LookupError):
@@ -165,7 +173,8 @@ class ResearchRuns:
             PlannerError: the LLM never returned a usable outline.
             ConfigError: a required API key is missing.
             ProviderRateLimitedError: the LLM provider still answered 429 after backoff.
-            ProviderError: the LLM provider failed (network, auth, 5xx...).
+            ProviderAuthError: the LLM provider rejected the API key (401/403).
+            ProviderError: the LLM provider failed (network, 5xx...).
         """
         thread_id = str(uuid4())
         self._claim(thread_id)
@@ -187,6 +196,8 @@ class ResearchRuns:
             )
             if not expected and is_rate_limit_error(exc):
                 raise ProviderRateLimitedError(retry_after_seconds(exc)) from exc
+            if not expected and is_auth_error(exc):
+                raise ProviderAuthError() from exc
             if not expected and is_provider_error(exc):
                 raise ProviderError(type(exc).__name__) from exc
             raise

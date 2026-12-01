@@ -28,6 +28,7 @@ from api.errors import (
     INTERNAL_ERROR,
     NOT_FOUND,
     PLANNER_ERROR,
+    PROVIDER_AUTH,
     PROVIDER_ERROR,
     PROVIDER_RATE_LIMITED,
     TOO_MANY_RUNS,
@@ -358,6 +359,35 @@ def test_gemini_and_langchain_model_errors_are_502(error):
     assert error_of(response, 502, "PROVIDER_ERROR")["message"] == PROVIDER_ERROR
 
 
+def _groq_error(cls, status):
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    return cls("Invalid API Key", response=httpx.Response(status, request=request), body=None)
+
+
+def _auth_errors():
+    from groq import AuthenticationError, PermissionDeniedError
+    from langchain_google_genai.chat_models import GoogleAuthenticationError
+
+    return [
+        _groq_error(AuthenticationError, 401),
+        _groq_error(PermissionDeniedError, 403),
+        GoogleAuthenticationError("API key not valid"),
+    ]
+
+
+@pytest.mark.parametrize("error", _auth_errors(), ids=["groq-401", "groq-403", "gemini-401"])
+def test_rejected_api_key_is_a_config_error_not_retry_later(error):
+    # A bad key is not fixed by retrying, so it is not PROVIDER_ERROR ("try again later").
+    def planner(state):
+        raise error
+
+    response = client_for({"planner": planner}).post("/research", json={"topic": "EVs"})
+
+    assert error_of(response, 503, "CONFIG_ERROR")["message"] == PROVIDER_AUTH
+    assert "retry-after" not in response.headers
+    assert "Invalid API Key" not in response.text and "not valid" not in response.text
+
+
 def test_validation_error_lists_fields_without_echoing_input():
     response = client_for().post("/research", json={"topic": "x" * 501, "extra": "secret-ish"})
 
@@ -386,12 +416,19 @@ def test_unknown_route_and_wrong_method_use_the_common_format():
     assert response.headers["allow"] == "POST"
 
 
-def test_openapi_documents_the_error_body():
+def test_openapi_documents_each_routes_own_errors():
     spec = client_for().get("/openapi.json").json()
 
-    for path, method in [("/research", "post"), ("/research/{thread_id}/outline", "post"), ("/research/{thread_id}", "get")]:
-        for status in ("404", "422", "502", "503"):
-            schema = spec["paths"][path][method]["responses"][status]["content"]["application/json"]["schema"]
+    expected = {
+        ("/research", "post"): {"202", "422", "429", "500", "502", "503"},
+        ("/research/{thread_id}/outline", "post"): {"202", "404", "409", "422", "429", "500"},
+        ("/research/{thread_id}", "get"): {"200", "404", "422", "500"},
+    }
+    for (path, method), statuses in expected.items():
+        responses = spec["paths"][path][method]["responses"]
+        assert set(responses) == statuses, (path, method)
+        for status in statuses - {"200", "202"}:
+            schema = responses[status]["content"]["application/json"]["schema"]
             assert schema == {"$ref": "#/components/schemas/ErrorResponse"}
     assert "HTTPValidationError" not in spec["components"]["schemas"]
 

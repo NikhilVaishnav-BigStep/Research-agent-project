@@ -15,13 +15,19 @@ Every non-2xx response has this body (`fields` only for 422):
 | 429    | `TOO_MANY_RUNS`         | `MAX_ACTIVE_RUNS` runs are executing |
 | 500    | `INTERNAL_ERROR`        | A bug; the traceback is in the server log |
 | 502    | `PLANNER_ERROR`         | The LLM never returned a usable outline |
-| 502    | `PROVIDER_ERROR`        | The LLM provider failed (network, auth, 5xx...) |
+| 502    | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
 | 503    | `PROVIDER_RATE_LIMITED` | The LLM provider still answered 429 after the SDK's backoff; see `Retry-After` |
-| 503    | `CONFIG_ERROR`          | A required setting (e.g. an API key) is missing |
+| 503    | `CONFIG_ERROR`          | A required setting (e.g. an API key) is missing, or the provider rejected the key (401/403) |
+| other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
+
+Provider errors are only classified while a run starts (`POST /research`, the planner).
+Later nodes run in the background: a failure there ends the run with `RunResponse.error`
+`RUN_FAILED`, whatever the cause.
 
 Messages are fixed text (or our own exception messages): provider exceptions can carry
 URLs, response bodies or LLM output, so their details go to the server log only. 422
-`fields` carry pydantic's location and message, never the submitted input.
+`fields` carry pydantic's `loc` and `msg` but not its `input`; pydantic's own messages
+don't quote the value, and request-body validators must not either.
 
     from api.errors import install_error_handlers
     install_error_handlers(app)
@@ -36,6 +42,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from agents.research.planner import PlannerError
 from api.runs import (
+    ProviderAuthError,
     ProviderError,
     ProviderRateLimitedError,
     RunConflictError,
@@ -48,6 +55,7 @@ from core.config import ConfigError
 PLANNER_ERROR = "The planner could not produce a usable outline. Try again or rephrase the topic."
 PROVIDER_ERROR = "The LLM provider failed or is unavailable. Try again later."
 PROVIDER_RATE_LIMITED = "The LLM provider is rate-limiting requests. Try again after the Retry-After delay."
+PROVIDER_AUTH = "The LLM provider rejected the configured API key. Check the key in the server configuration."
 TOO_MANY_RUNS = "Too many research runs in progress. Try again later."
 NOT_FOUND = "research run not found"
 VALIDATION_ERROR = "The request is invalid; see fields."
@@ -59,10 +67,17 @@ DEFAULT_RETRY_AFTER_SECONDS = 60
 # Codes for Starlette's own HTTP errors (unknown route, wrong method...).
 _HTTP_CODES: dict[int, ErrorCode] = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}
 
-# For `responses=` on routes, so OpenAPI documents the common body.
-ERROR_RESPONSES: dict[int | str, dict] = {
-    status: {"model": ErrorResponse} for status in (404, 409, 422, 429, 500, 502, 503)
-}
+
+def error_responses(*statuses: int) -> dict[int | str, dict]:
+    """`responses=` for a route: documents the common error body for `statuses` in OpenAPI."""
+    return {status: {"model": ErrorResponse} for status in statuses}
+
+
+# The errors each route can actually return. 422 is listed on every route with parameters
+# because FastAPI documents its own 422 body there otherwise.
+START_ERRORS = error_responses(422, 429, 500, 502, 503)  # POST /research
+DECIDE_ERRORS = error_responses(404, 409, 422, 429, 500)  # POST /research/{id}/outline
+GET_ERRORS = error_responses(404, 422, 500)  # GET /research/{id}
 
 
 def error_response(
@@ -113,9 +128,11 @@ def install_error_handlers(app: FastAPI) -> None:
         # Fixed text: the exception can quote the topic and malformed LLM output.
         return error_response(502, "PLANNER_ERROR", PLANNER_ERROR)
 
-    # Registered for ProviderError; a ProviderRateLimitedError (its subclass) gets the 503.
+    # Registered for ProviderError; its subclasses get their own status below.
     @app.exception_handler(ProviderError)
     async def _provider_error(request: Request, exc: ProviderError) -> JSONResponse:
+        if isinstance(exc, ProviderAuthError):
+            return error_response(503, "CONFIG_ERROR", PROVIDER_AUTH)
         if isinstance(exc, ProviderRateLimitedError):
             wait = exc.retry_after if exc.retry_after is not None else DEFAULT_RETRY_AFTER_SECONDS
             headers = {"Retry-After": str(max(1, math.ceil(wait)))}

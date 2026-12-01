@@ -10,7 +10,9 @@
 
 Retry `n` (0-based) waits between half and all of `min(cap, base * 2**n)` (equal
 jitter: the wait always grows, and parallel callers don't retry in lockstep). If the
-provider said how long to wait (`Retry-After`), that is used instead, up to `cap`.
+provider said how long to wait (`Retry-After`), that is used instead; when it asks for
+longer than `cap`, `call_with_backoff` gives up at once (waiting only `cap` would just
+earn another 429), so the caller can fail over.
 
 LLM calls don't use `call_with_backoff`: the Groq and Gemini SDKs already back off
 exponentially on 429/5xx and honour `Retry-After`, so `core.llm.get_llm()` only sets
@@ -23,13 +25,18 @@ import time
 from collections.abc import Callable, Iterator
 from typing import TypeVar
 
-from langchain_core.exceptions import ModelRateLimitError
+from langchain_core.exceptions import (
+    ModelAuthenticationError,
+    ModelPermissionDeniedError,
+    ModelRateLimitError,
+)
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
 RATE_LIMIT_STATUS = 429
+AUTH_STATUSES = (401, 403)
 DEFAULT_BACKOFF_BASE = 1.0  # seconds before the first retry (upper bound)
 DEFAULT_BACKOFF_CAP = 8.0  # longest single wait
 
@@ -48,6 +55,18 @@ def _chain(exc: BaseException) -> Iterator[BaseException]:
         current = current.__cause__
 
 
+def _status_in(err: BaseException, statuses: tuple[int, ...]) -> bool:
+    """True if `err` carries one of `statuses`: `status_code` (Groq, httpx), `code`
+    (google-genai) or `response.status_code`. Duck-typed, so no SDK is imported."""
+    response = getattr(err, "response", None)
+    candidates = (
+        getattr(err, "status_code", None),
+        getattr(err, "code", None),
+        getattr(response, "status_code", None),
+    )
+    return any(isinstance(c, int) and c in statuses for c in candidates)
+
+
 def is_rate_limit_error(exc: BaseException) -> bool:
     """True if `exc`, or an error it was raised from, is a provider's 429.
 
@@ -55,15 +74,24 @@ def is_rate_limit_error(exc: BaseException) -> bool:
     and any SDK error carrying `status_code == 429` (Groq, httpx responses) or
     `code == 429` (google-genai), so no SDK has to be imported here.
     """
-    for err in _chain(exc):
-        if isinstance(err, ModelRateLimitError):
-            return True
-        if RATE_LIMIT_STATUS in (getattr(err, "status_code", None), getattr(err, "code", None)):
-            return True
-        response = getattr(err, "response", None)
-        if getattr(response, "status_code", None) == RATE_LIMIT_STATUS:
-            return True
-    return False
+    return any(
+        isinstance(err, ModelRateLimitError) or _status_in(err, (RATE_LIMIT_STATUS,))
+        for err in _chain(exc)
+    )
+
+
+def is_auth_error(exc: BaseException) -> bool:
+    """True if `exc`, or an error it was raised from, is a provider's 401/403: a bad or
+    unauthorised API key. Never worth retrying; it is a configuration problem.
+
+    Recognises LangChain's `ModelAuthenticationError` / `ModelPermissionDeniedError`
+    (Gemini's wrappers) and SDK errors carrying a 401/403 status (Groq, google-genai).
+    """
+    return any(
+        isinstance(err, (ModelAuthenticationError, ModelPermissionDeniedError))
+        or _status_in(err, AUTH_STATUSES)
+        for err in _chain(exc)
+    )
 
 
 def retry_after_seconds(exc: BaseException) -> float | None:
@@ -118,7 +146,9 @@ def call_with_backoff(
     """Call `fn`; when it raises an error `should_retry` accepts, wait and try again.
 
     Makes at most `max_retries + 1` calls. The last error is re-raised once the retries
-    are used up; errors `should_retry` rejects are re-raised at once.
+    are used up; errors `should_retry` rejects are re-raised at once, and so is an error
+    whose `Retry-After` is longer than `cap` (a shorter wait would only hit the limit
+    again, so the caller should fail over or give up instead).
     """
     if max_retries < 0:
         raise ValueError(f"max_retries must be >= 0, got {max_retries}")
@@ -128,7 +158,14 @@ def call_with_backoff(
         except Exception as exc:
             if retry == max_retries or not should_retry(exc):
                 raise
-            delay = backoff_delay(retry, base=base, cap=cap, retry_after=retry_after_seconds(exc))
+            retry_after = retry_after_seconds(exc)
+            if retry_after is not None and retry_after > cap:
+                logger.warning(
+                    "%s rate-limited (%s); Retry-After %.0fs is over the %.0fs cap, not retrying",
+                    label, type(exc).__name__, retry_after, cap,
+                )
+                raise
+            delay = backoff_delay(retry, base=base, cap=cap, retry_after=retry_after)
             logger.warning(
                 "%s rate-limited (%s); retry %d/%d in %.1fs",
                 label, type(exc).__name__, retry + 1, max_retries, delay,

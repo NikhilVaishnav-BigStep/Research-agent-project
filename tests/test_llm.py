@@ -147,3 +147,63 @@ def test_groq_gives_up_after_max_retries(settings, monkeypatch):
     with pytest.raises(RateLimitError):
         llm.invoke("hello")
     assert len(calls) == 3
+
+
+GEMINI_OK = {"candidates": [{"content": {"parts": [{"text": "hi"}], "role": "model"}, "finishReason": "STOP"}]}
+GEMINI_429 = {"error": {"code": 429, "message": "quota exceeded", "status": "RESOURCE_EXHAUSTED"}}
+
+
+@pytest.fixture
+def gemini_sleeps(monkeypatch):
+    """Record google-genai's backoff waits instead of sleeping (it waits via tenacity)."""
+    import types
+
+    import tenacity.nap
+
+    sleeps = []
+    monkeypatch.setattr(tenacity.nap, "time", types.SimpleNamespace(sleep=sleeps.append))
+    return sleeps
+
+
+def gemini_with(settings, handler, **kwargs):
+    import httpx
+
+    return get_llm(
+        "gemini", settings=settings, client_args={"transport": httpx.MockTransport(handler)}, **kwargs
+    )
+
+
+def test_real_gemini_client_backs_off_on_429_then_succeeds(settings, gemini_sleeps):
+    import httpx
+
+    answers = [httpx.Response(429, json=GEMINI_429), httpx.Response(429, json=GEMINI_429), httpx.Response(200, json=GEMINI_OK)]
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return answers[len(calls) - 1]
+
+    llm = gemini_with(settings, handler)  # LLM_MAX_RETRIES default (5) covers two 429s
+
+    assert llm.invoke("hello").content == "hi"
+    assert len(calls) == 3
+    assert len(gemini_sleeps) == 2 and all(s > 0 for s in gemini_sleeps)
+
+
+@pytest.mark.parametrize("max_retries", [0, 2])
+def test_gemini_makes_max_retries_plus_one_calls(settings, gemini_sleeps, max_retries):
+    """LLM_MAX_RETRIES means retries after the first call for Gemini too (builder passes n + 1)."""
+    import httpx
+    from langchain_core.exceptions import ModelRateLimitError
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429, json=GEMINI_429)
+
+    llm = gemini_with(settings, handler, max_retries=max_retries)
+    with pytest.raises(ModelRateLimitError):
+        llm.invoke("hello")
+    assert len(calls) == max_retries + 1
+    assert len(gemini_sleeps) == max_retries

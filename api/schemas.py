@@ -43,7 +43,11 @@ ErrorCode = Literal[
 
 
 class FieldError(BaseModel):
-    """Where a request failed validation (pydantic's `loc`) and why. Never the input."""
+    """Where a request failed validation (pydantic's `loc`) and why (its `msg`).
+
+    Pydantic's `input` is left out. Its own messages don't quote the value; validators on
+    request bodies must not either.
+    """
 
     loc: list[str | int]
     message: str

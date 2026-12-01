@@ -42,8 +42,11 @@ def _build_gemini(
 ) -> BaseChatModel:
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    # Gemini's `max_retries` counts attempts including the first call (and 0 means its
-    # default of 5), so n retries is n + 1 attempts.
+    # Gemini's `max_retries` counts attempts including the first call: langchain-google-genai
+    # (4.5) passes it as `HttpRetryOptions(attempts=...)`, which google-genai (3.6,
+    # `_api_client.retry_args`) feeds to tenacity's `stop_after_attempt`. So n retries is
+    # n + 1 attempts. tests/test_llm.py checks this against a mock transport, so an SDK
+    # upgrade that changes the meaning fails the tests.
     return ChatGoogleGenerativeAI(
         model=model,
         google_api_key=api_key,

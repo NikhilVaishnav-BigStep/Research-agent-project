@@ -78,7 +78,7 @@ sources = [r.to_source() for r in results]        # -> core.models.Source
 
 Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, quota, bad key, network error, timeout) or returns nothing, DuckDuckGo (`ddgs`) is used automatically (a failure is logged as a warning, an empty result at info level). Each provider gets at most `SEARCH_TIMEOUT` seconds. `SearchError` is raised only if every provider fails. With no `TAVILY_API_KEY`, search runs on DuckDuckGo alone.
 
-A provider that answers `429` is retried first: up to `SEARCH_MAX_RETRIES` times (default 2), waiting about 1 s, then 2 s, 4 s... (at most 8 s, with jitter) before falling back. Other failures fall back at once. The backoff helpers live in `core/retry.py`.
+A provider that answers `429` is retried first: up to `SEARCH_MAX_RETRIES` times (default 2), waiting about 1 s, then 2 s, 4 s... (at most 8 s, with jitter) before falling back. A provider that asks for a longer wait (`Retry-After` over 8 s) is not retried: the chain falls back at once. Other failures fall back at once. The backoff helpers live in `core/retry.py`.
 
 ## Run the API
 
@@ -145,15 +145,20 @@ Every error response has the same body (`api/errors.py`); `fields` appears only 
 | `404`  | `NOT_FOUND`             | Unknown `thread_id` (GET or outline decision) or unknown route |
 | `405`  | `METHOD_NOT_ALLOWED`    | Wrong HTTP method; see the `Allow` header |
 | `409`  | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one (already approved, running or finished) |
-| `422`  | `VALIDATION_ERROR`      | Invalid body: for step 1 a missing, non-string, blank or > 500-character `topic`; for step 2 an unknown `decision`, `edit` without sections, `approve` with sections; unknown fields in either. `fields` gives each location and reason (never the submitted value) |
+| `422`  | `VALIDATION_ERROR`      | Invalid body: for step 1 a missing, non-string, blank or > 500-character `topic`; for step 2 an unknown `decision`, `edit` without sections, `approve` with sections; unknown fields in either. `fields` gives each location and pydantic's reason, without the submitted value |
 | `429`  | `TOO_MANY_RUNS`         | 8 runs are already executing; try again later |
 | `500`  | `INTERNAL_ERROR`        | A bug; the traceback is in the server log |
 | `502`  | `PLANNER_ERROR`         | The planner returned an unusable outline after its retries |
-| `502`  | `PROVIDER_ERROR`        | The LLM provider failed (network, auth, 5xx...) |
+| `502`  | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
 | `503`  | `PROVIDER_RATE_LIMITED` | The LLM provider still answered `429` after `LLM_MAX_RETRIES` backoff retries; wait for `Retry-After` (the provider's value, else 60 s) |
-| `503`  | `CONFIG_ERROR`          | A required API key is missing (e.g. `GROQ_API_KEY`); the message names the variable |
+| `503`  | `CONFIG_ERROR`          | A required API key is missing (the message names the variable, e.g. `GROQ_API_KEY`), or the LLM provider rejected the key (`401`/`403`); retrying won't help until the configuration is fixed |
+| other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
 
-Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log.
+Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 only (the planner runs inside the request). A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
+
+Treat the `code` values as the API contract: clients should branch on `code` (and `Retry-After`), not on `message`.
+
+**Migrating from the old error body:** before T022, errors were `{"detail": "..."}` (and FastAPI's list for `422`). Read `error.code` / `error.message` instead of `detail`, and `error.fields` instead of the `422` list. `RunResponse.error` changed from a string to the same `{code, message}` object.
 
 ## Contributing
 

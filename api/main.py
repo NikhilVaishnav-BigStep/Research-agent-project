@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from fastapi import BackgroundTasks, FastAPI, Request, Response
 
 from agents.research.approval import OutlineDecision
-from api.errors import ERROR_RESPONSES, install_error_handlers
+from api.errors import DECIDE_ERRORS, GET_ERRORS, START_ERRORS, install_error_handlers
 from api.runs import ResearchRuns, RunNotFoundError
 from api.schemas import DecisionResponse, ResearchRequest, RunResponse, StartResponse
 
@@ -67,7 +67,7 @@ def create_app(runs: ResearchRuns | None = None) -> FastAPI:
         return {"status": "ok"}
 
     @app.post(
-        "/research", status_code=202, response_model=StartResponse, responses=ERROR_RESPONSES
+        "/research", status_code=202, response_model=StartResponse, responses=START_ERRORS
     )
     def start_research(body: ResearchRequest, request: Request, response: Response) -> StartResponse:
         """Plan the report and pause: the outline waits for approval (T017)."""
@@ -79,7 +79,7 @@ def create_app(runs: ResearchRuns | None = None) -> FastAPI:
         "/research/{thread_id}/outline",
         status_code=202,
         response_model=DecisionResponse,
-        responses=ERROR_RESPONSES,
+        responses=DECIDE_ERRORS,
     )
     def decide_outline(
         thread_id: str,
@@ -96,7 +96,7 @@ def create_app(runs: ResearchRuns | None = None) -> FastAPI:
         response.headers["Location"] = f"/research/{thread_id}"
         return DecisionResponse(thread_id=thread_id, status="running")
 
-    @app.get("/research/{thread_id}", response_model=RunResponse, responses=ERROR_RESPONSES)
+    @app.get("/research/{thread_id}", response_model=RunResponse, responses=GET_ERRORS)
     async def get_research(thread_id: str, request: Request) -> RunResponse:
         """Status, outline and report of one run."""
         run = get_runs(request).get(thread_id)
