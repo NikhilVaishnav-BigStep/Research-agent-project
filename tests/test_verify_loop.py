@@ -84,9 +84,12 @@ class VerifyLLM:
     """Supports every cited passage, except for claims containing BAD.
     `fail_rechecks`: {title: exception or None} raised/returned from that section's 2nd call on."""
 
-    def __init__(self, fail_rechecks=None):
+    def __init__(self, fail_rechecks=None, down=(), flip=()):
         self.sections: list[str] = []
+        self.asked: list[tuple[str, list[str]]] = []  # (section title, claim texts) per call
         self.fail_rechecks = fail_rechecks or {}
+        self.down = set(down)  # section titles whose every call fails
+        self.flip = set(flip)  # claim texts rejected from their second check on
 
     def with_structured_output(self, schema):
         assert schema is VerifyJudgement
@@ -95,14 +98,19 @@ class VerifyLLM:
             prompt = messages[1].content
             title = re.search(r"<section>(.+)</section>", prompt).group(1)
             self.sections.append(title)
+            claims = re.findall(r'<claim number="(\d+)" cites="([^"]*)">(.*)</claim>', prompt)
+            seen_before = {text for _, texts in self.asked for text in texts}
+            self.asked.append((title, [text for _, _, text in claims]))
+            if title in self.down:
+                raise ConnectionError("verify provider down")
             if title in self.fail_rechecks and self.sections.count(title) > 1:
                 failure = self.fail_rechecks[title]
                 if failure is None:
                     return None  # model answered in prose
                 raise failure
             verdicts = []
-            for number, cites, text in re.findall(r'<claim number="(\d+)" cites="([^"]*)">(.*)</claim>', prompt):
-                ok = BAD not in text
+            for number, cites, text in claims:
+                ok = BAD not in text and not (text in self.flip and text in seen_before)
                 verdicts.append(
                     ClaimVerdict(
                         claim_number=int(number),
@@ -366,6 +374,119 @@ def test_first_verify_failing_everywhere_still_fails_the_run():
     writer = WriterLLM(drafts={"Market": draft("M [S1]."), "Policy": draft("P [S3].")})
     with pytest.raises(RuntimeError, match="down"):
         make_graph(writer, Down()).invoke(new_research_state(TOPIC))
+
+
+# ------------------------------------------------------------------ review of PR #30
+
+
+def test_rewrite_round_with_a_failing_unrelated_section_does_not_fail_the_run():
+    """Review 1: Policy's verify is down, Market has a rejected claim. The loop pass
+    must not turn a usable report into a failed run."""
+    writer = WriterLLM(
+        drafts={"Market": draft("Ok [S1].", f"{BAD} [S2]."), "Policy": draft("P [S3].")},
+        rewrites={"Market": rewrite("Fixed [S2].")},
+    )
+    verifier = VerifyLLM(down={"Policy"})
+    result = make_graph(writer, verifier).invoke(new_research_state(TOPIC))
+    assert claim_texts(result, "market") == ["Ok [S1].", "Fixed [S2]."]
+    assert result["sections"]["market"].status == SectionStatus.VERIFIED
+    assert result["sections"]["policy"].status == SectionStatus.DRAFTED  # as without the loop
+    assert verifier.sections.count("Policy") == 2
+
+
+def test_first_pass_with_every_verify_call_failing_still_raises():
+    writer = WriterLLM(drafts={"Market": draft("M [S1]."), "Policy": draft("P [S3].")})
+    with pytest.raises(ConnectionError):
+        make_graph(writer, VerifyLLM(down={"Market", "Policy"})).invoke(new_research_state(TOPIC))
+
+
+def test_recheck_judges_only_the_corrected_claims():
+    """Review 2: claims verified in round 1 are not judged again, so a different
+    verdict on a second look can't drop them."""
+    writer = WriterLLM(
+        drafts={"Market": draft("Sales rose [S1].", f"{BAD} [S2]."), "Policy": draft("P [S3].")},
+        rewrites={"Market": rewrite("Fixed [S2].")},
+    )
+    verifier = VerifyLLM(flip={"Sales rose."})  # would reject it if asked twice
+    result = make_graph(writer, verifier).invoke(new_research_state(TOPIC))
+    market_calls = [texts for title, texts in verifier.asked if title == "Market"]
+    assert market_calls == [["Sales rose.", BAD + "."], ["Fixed."]]
+    assert claim_texts(result, "market") == ["Sales rose [S1].", "Fixed [S2]."]
+    assert [s.id for s in compile_report(result).sections] == ["market", "policy"]
+
+
+@pytest.mark.parametrize("repeat", [f"{BAD} [S2].", f"{BAD.lower()}  [S1]."], ids=["verbatim", "re-cited"])
+def test_rejected_paragraph_returned_unchanged_is_dropped(repeat):
+    """Review 3: the rejected text can't come back for a second verdict."""
+    writer = WriterLLM(
+        drafts={"Market": draft("Ok [S1].", f"{BAD} [S2]."), "Policy": draft("P [S3].")},
+        rewrites={"Market": rewrite(repeat)},
+    )
+    verifier = VerifyLLM()
+    result = make_graph(writer, verifier).invoke(new_research_state(TOPIC))
+    assert claim_texts(result, "market") == ["Ok [S1]."]
+    assert verifier.sections.count("Market") == 1  # nothing new to check
+    assert "[market] rewritten paragraph repeats a rejected one unchanged; dropped" in log(result)
+
+
+def test_verification_keeps_every_round_for_eval():
+    """Review 4: the first round's rejected verdict stays, so groundedness isn't inflated."""
+    from agents.research.verify import groundedness
+
+    writer = WriterLLM(
+        drafts={"Market": draft("A [S1].", "B [S1].", f"{BAD} [S2]."), "Policy": draft("P [S3].")},
+        rewrites={"Market": rewrite("Fixed [S2].")},
+    )
+    result = make_graph(writer).invoke(new_research_state(TOPIC))
+    market = result["verification"]["market"].claims
+    assert [(c.text, c.label, c.attempt) for c in market] == [
+        ("A [S1].", "supported", 0),
+        ("B [S1].", "supported", 0),
+        (f"{BAD} [S2].", "unsupported", 0),
+        ("Fixed [S2].", "supported", 1),
+    ]
+    assert groundedness({"market": result["verification"]["market"]}) == 0.75
+    assert groundedness({"market": result["verification"]["market"]}, attempt=0) == pytest.approx(2 / 3)
+    assert groundedness({"market": result["verification"]["market"]}, attempt=1) == 1.0
+    assert rejected_claims(result["verification"]["market"]) == []  # latest round is clean
+
+
+def test_loop_pass_only_rewrites_and_does_not_redraft_planned_sections():
+    """Minor: a section whose first draft failed waits for the next run, so the loop
+    pass can't start a new first round."""
+    writer = WriterLLM(
+        drafts={"Market": draft("Ok [S1].", f"{BAD} [S2]."), "Policy": [RuntimeError("503"), draft("P [S3].")]},
+        rewrites={"Market": rewrite("Fixed [S2].")},
+    )
+    result = make_graph(writer).invoke(new_research_state(TOPIC))
+    assert [(kind, title) for kind, title, _ in writer.calls] in (
+        [("draft", "Market"), ("draft", "Policy"), ("rewrite", "Market")],
+        [("draft", "Policy"), ("draft", "Market"), ("rewrite", "Market")],
+    )
+    assert result["sections"]["policy"].status == SectionStatus.PLANNED
+
+
+def test_checkpointed_run_resumes_mid_loop():
+    """Minor: a run that fails during the rewrite pass resumes from its checkpoint and
+    finishes the loop without redoing the first pass."""
+    writer = WriterLLM(
+        drafts={"Market": draft("Ok [S1].", f"{BAD} [S2]."), "Policy": draft("P [S3].")},
+        rewrites={"Market": [TypeError("bug in this attempt"), rewrite("Fixed [S2].")]},
+    )
+    verifier = VerifyLLM()
+    graph = make_graph(writer, verifier, checkpointer=InMemorySaver(serde=checkpoint_serde()))
+    config = {"configurable": {"thread_id": "t1"}}
+    with pytest.raises(TypeError):
+        graph.invoke(new_research_state(TOPIC), config)
+    assert graph.get_state(config).next == ("writer",)
+    assert graph.get_state(config).values["rewrites"]["market"].pending
+
+    result = graph.invoke(None, config)  # resume
+    assert claim_texts(result, "market") == ["Ok [S1].", "Fixed [S2]."]
+    assert [kind for kind, _, _ in writer.calls] == ["draft", "draft", "rewrite", "rewrite"]
+    assert verifier.sections.count("Market") == 2 and verifier.sections.count("Policy") == 1
+    assert result["rewrites"]["market"].pending is False
+    assert_no_unsupported_claim_in_report(result)
 
 
 def test_bug_in_rewrite_propagates():

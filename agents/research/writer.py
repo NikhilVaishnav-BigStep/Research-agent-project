@@ -46,10 +46,11 @@ queues a pending `RewriteRequest` in `state["rewrites"]` and routes back here. F
 such a section the writer does not draft from scratch: `rewrite_section` sends the
 rejected claims with verify's reasons (prompt `prompts/rewrite.md`), plus the claims
 verify kept, and adds the corrected paragraphs that pass the same checks as a first
-draft to the kept claims. The section goes back to `DRAFTED` for verify to check
+draft (and don't repeat a kept or rejected paragraph) after the kept claims. The section goes back to `DRAFTED` for verify to check
 again; if nothing usable comes back, it is left as verify left it (the rejected
 claims stay dropped). Every request is marked handled (`pending=False`), whatever
-the outcome. A failed rewrite never fails the run.
+the outcome. A failed rewrite never fails the run. A pass with queued rewrites does
+only those: `PLANNED` sections without a request are drafted on the next run.
 
 Sections are drafted in parallel with LangChain's `ContextThreadPoolExecutor`, which
 copies the caller's context into each worker, so the LLM calls stay inside the run's
@@ -57,9 +58,10 @@ callbacks and LangSmith trace (T043 system metrics count their calls and tokens)
 
 Failures: `ConfigError` (missing key) is raised before any LLM call. If the LLM call
 fails for some sections but not all, the drafted sections are kept and the failures
-are logged (with a traceback in the module logger); if it fails for every section,
-the first error is raised, so the run fails loudly instead of producing an empty
-report. Programming errors (`AttributeError`, `TypeError`, `LookupError`, ...) are
+are logged (with a traceback in the module logger); if it fails for every section on
+a drafting pass, the first error is raised, so the run fails loudly instead of
+producing an empty report. A rewrite pass (verify loop) never raises for a failed
+call: the report already has its verified sections. Programming errors (`AttributeError`, `TypeError`, `LookupError`, ...) are
 never treated as a failed LLM call: they always propagate.
 """
 
@@ -82,7 +84,7 @@ from agents.research.prompting import escape_attr as _esc_attr
 from agents.research.prompting import escape_text as _esc
 from agents.research.prompting import one_line as _one_line
 from agents.research.state import ClaimVerification, ErrorRecord, ResearchState, RewriteRequest
-from core.citations import rewrite_citations
+from core.citations import rewrite_citations, strip_citations
 from core.config import PROJECT_ROOT
 from core.models import Claim, Section, SectionStatus, Source
 
@@ -331,6 +333,11 @@ def write_section(
     return section.model_copy(update={"claims": claims, "status": SectionStatus.DRAFTED}), errors
 
 
+def _plain(text: str) -> str:
+    """Claim text without citation markers, whitespace-collapsed and case-folded."""
+    return _one_line(strip_citations(text)).casefold()
+
+
 def rewrite_section(
     llm: BaseChatModel,
     topic: str,
@@ -362,13 +369,18 @@ def rewrite_section(
         log(f"{exc}; {count} rejected claim(s) stay dropped")
         return None, errors
 
-    kept_texts = {claim.text for claim in section.claims}
+    # Compared without markers or case, so a re-cited copy still counts as a repeat.
+    kept_texts = {_plain(claim.text) for claim in section.claims}
+    rejected_texts = {_plain(claim.text) for claim in request.rejected}
     new_claims = []
     for claim in _check_draft(draft, sources, log):
-        if claim.text in kept_texts:
+        text = _plain(claim.text)
+        if text in kept_texts:
             log("rewritten paragraph repeats a kept one; dropped")
+        elif text in rejected_texts:
+            log("rewritten paragraph repeats a rejected one unchanged; dropped")
         else:
-            kept_texts.add(claim.text)
+            kept_texts.add(text)
             new_claims.append(claim)
     if not new_claims:
         log(f"rewrite gave no cited paragraph; {count} rejected claim(s) stay dropped")
@@ -419,7 +431,9 @@ def make_writer_node(
         jobs: list[tuple[Section, list[Source], RewriteRequest | None]] = []
         for section in sections.values():
             request = requests.get(section.id)
-            if request is None and section.status != SectionStatus.PLANNED:
+            # A verify-loop pass (rewrites queued) only rewrites; fresh drafts wait for the
+            # next run, so the loop can't start new first rounds (T015).
+            if request is None and (requests or section.status != SectionStatus.PLANNED):
                 continue
             sources = readable_sources(state, section.id)
             if not sources:
@@ -457,9 +471,8 @@ def make_writer_node(
 
             # Only first drafts can fail the run: a failed rewrite leaves the verified
             # claims in place and its rejected claims dropped, which is a usable report.
-            drafts = [r for (_, _, req), r in zip(jobs, results, strict=True) if req is None]
-            if drafts and not requests and all(isinstance(r, Exception) for r in drafts):
-                raise drafts[0]  # nothing could be written: fail loudly
+            if not requests and all(isinstance(r, Exception) for r in results):
+                raise results[0]  # nothing could be written: fail loudly
             for (section, _, request), result in zip(jobs, results, strict=True):
                 if isinstance(result, Exception):
                     outcome = (

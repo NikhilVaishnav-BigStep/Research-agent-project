@@ -19,7 +19,9 @@ Design:
 * `verification` maps a section ID to what the verify node (T014) found for each of
   its claims: per cited source, supported or not and why. Merged by ID; kept for
   the eval harness (citation validity, groundedness) and for showing the user why
-  a claim or citation was removed.
+  a claim or citation was removed. After a verify-loop rewrite (T015) the section's
+  entry holds every round: the first draft's verdicts (rejected claims included)
+  followed by the rewritten claims' verdicts (`ClaimVerification.attempt`).
 * `rewrites` maps a section ID to its verify-loop rewrite request (T015): the claims
   verify rejected, which rewrite attempt it is, and whether the writer has handled
   it yet. Merged by ID; a section with a request at the attempt limit is never sent
@@ -136,6 +138,7 @@ class ClaimVerification(_Model):
     reason: str = Field(min_length=1, description="Why the claim got its label.")
     checks: list[CitationCheck] = Field(default_factory=list, description="One per cited source.")
     unsupported_parts: list[str] = Field(default_factory=list)
+    attempt: int = Field(default=0, ge=0, description="0 = first draft; n = the n-th verify-loop rewrite (T015).")
 
     @property
     def kept(self) -> bool:

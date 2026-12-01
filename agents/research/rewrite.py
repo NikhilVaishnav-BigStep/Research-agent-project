@@ -9,9 +9,11 @@ gate, which runs right after verify, looks at those verdicts: for every section
 where verify rejected a claim (`partially_supported` or `unsupported`) it queues a
 `RewriteRequest` in `state["rewrites"]` and routes back to the writer, which
 rewrites only the rejected claims of those sections from the section's sources
-(see `agents.research.writer.rewrite_section`). Verify then checks the section
-again. A section gets at most MAX_REWRITES rewrite rounds; after that, whatever
-verify still rejects stays dropped (verify has logged it), and the run ends.
+(see `agents.research.writer.rewrite_section`). Verify then checks only the
+corrected claims; the claims it kept before (`RewriteRequest.kept`) stay verified
+and are not judged again. A section gets at most MAX_REWRITES rewrite rounds; after
+that, whatever verify still rejects stays dropped (verify has logged it), and the run
+ends. A writer pass on the loop only handles queued rewrites (no fresh drafts).
 
 Failed re-check: the rewritten section (kept claims + corrected ones) is `DRAFTED`
 until verify checks it again. If that check fails (provider error or malformed
@@ -20,8 +22,9 @@ the claims verify had kept before the rewrite (`RewriteRequest.kept`), back to
 `VERIFIED` (or `PLANNED` if there were none), and logs it. So a rewrite can only add
 verified claims, never lose them.
 
-The limit is per section: a section whose first verify call failed (left `DRAFTED`)
-can still get its rewrite round later in the same run.
+The limit is per section, not per run: a section whose first verify call failed (left
+`DRAFTED`) is checked again on a loop pass and can then get its own rewrite round, so
+a run makes at most one loop pass per section (in practice one).
 
 Why the gate counts attempts, not the writer: the routing decision and the counter
 live in the same node, so the loop ends after MAX_REWRITES rounds whatever the
@@ -52,8 +55,12 @@ MAX_REWRITES = 1  # ticket T015: "max 1 retry", then drop and log
 
 
 def rejected_claims(verification: SectionVerification) -> list[ClaimVerification]:
-    """The claims verify did not keep (`partially_supported` or `unsupported`)."""
-    return [claim for claim in verification.claims if not claim.kept]
+    """The claims verify did not keep (`partially_supported` or `unsupported`) in the
+    latest round; earlier rounds stay in the history but were already handled."""
+    if not verification.claims:
+        return []
+    latest = max(claim.attempt for claim in verification.claims)
+    return [claim for claim in verification.claims if claim.attempt == latest and not claim.kept]
 
 
 def plan_rewrites(

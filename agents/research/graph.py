@@ -1,5 +1,5 @@
 """Research graph: planner -> [approve_outline] -> search -> reader -> writer -> verify
--> request_rewrites -> (writer -> verify -> request_rewrites, at most once) -> END.
+-> request_rewrites -> (writer -> verify -> request_rewrites, while rewrites are queued) -> END.
 
     from agents.research.graph import build_research_graph
     from agents.research.state import new_research_state
@@ -17,8 +17,10 @@ report with `agents.research.compile.report_markdown(result)` (T011).
 
 Verify loop (T015): after verify, `request_rewrites` (agents/research/rewrite.py)
 sends sections with rejected claims back to the writer, which rewrites only those
-claims; verify checks them again. Each section gets at most MAX_REWRITES (1) rewrite
-round; what verify still rejects stays dropped and logged.
+claims; verify checks only the corrected ones. Each section gets at most MAX_REWRITES
+(1) rewrite round; what verify still rejects stays dropped and logged. Normally that is
+one loop pass; a section whose first verify call failed can get its round on a later
+pass (see agents/research/rewrite.py).
 
 With `outline_approval=True` (opt-in; it needs a checkpointer), the run pauses after
 the planner for outline approval (T017, see agents/research/approval.py) and
