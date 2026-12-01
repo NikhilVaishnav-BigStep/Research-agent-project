@@ -1,13 +1,18 @@
 """Sentiment node (T027): per-section sentiment from an LLM, then an overall label.
 
-For every written report section without a sentiment yet, the node asks the LLM
+For every written report section without a sentiment yet, or whose text changed
+since its sentiment was computed (`SectionSentiment.text_hash` differs from
+`section_hash(section)`, e.g. after a section edit on the same thread), the node asks the LLM
 (`core.llm.get_llm(temperature=0)`, system prompt `prompts/sentiment_section.md`)
 for a label (`positive` / `neutral` / `negative`) and a short justification, one call
 per section, sections in parallel. The section's claims are sent as plain text
 (citation markers stripped), tagged and escaped like the research prompts, so report
 text cannot pose as instructions.
 
-Once every written section has a sentiment, one more call
+Sentiments of sections no longer written in the report are deleted (`None` through
+`merge_by_id`), and so is the old sentiment of an edited section whose re-analysis fails.
+
+Once every written section has a current sentiment, one more call
 (`prompts/sentiment_overall.md`) reads the topic and each section's title, label and
 justification and returns the overall label with a justification. The LLM weighs
 sections by how central they are, instead of a plain majority vote.
@@ -21,9 +26,11 @@ Failures:
 * A malformed answer (invalid label, blank justification, no structured output) or a
   provider error for one section is logged to `errors` as `[<section id>] ...` and
   that section is skipped; the next run retries only the missing sections.
-* The overall label is only computed when every written section has a sentiment, so
-  it never describes part of the report. While sections are missing it stays None
-  (logged); a failed overall call is logged too and retried on the next run.
+* The overall label is only computed when every written section has a current
+  sentiment, so it never describes part of the report. It is recomputed whenever a
+  section was (re-)analysed or removed. While sections are missing it is None (logged;
+  an existing overall is cleared when sections changed, since it is stale); a failed
+  overall call is logged too and retried on the next run.
 * If every section call fails, the first error is raised, so the run fails loudly.
 * Programming errors always propagate. `ConfigError` (missing key) is raised before any call.
 """
@@ -39,10 +46,16 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables.config import ContextThreadPoolExecutor
 from pydantic import BaseModel, Field, ValidationError
 
-from agents.analysis.state import AnalysisState, OverallSentiment, SectionSentiment, SentimentLabel
+from agents.analysis.state import (
+    AnalysisState,
+    OverallSentiment,
+    SectionSentiment,
+    SentimentLabel,
+    section_hash,
+    section_text,
+)
 from agents.research.prompting import escape_attr, escape_text, one_line
 from agents.research.state import ErrorRecord
-from core.citations import strip_citations
 from core.config import PROJECT_ROOT
 from core.models import Section
 
@@ -80,11 +93,6 @@ def section_system_prompt() -> str:
 
 def overall_system_prompt() -> str:
     return _load(OVERALL_PROMPT_PATH.name)
-
-
-def section_text(section: Section) -> str:
-    """The section's claims as plain paragraphs, citation markers removed."""
-    return "\n\n".join(strip_citations(c.text, c.source_ids) for c in section.claims)
 
 
 def build_section_prompt(topic: str, section: Section) -> str:
@@ -129,7 +137,12 @@ def _ask(llm: BaseChatModel, system: str, prompt: str) -> SentimentVerdict:
 def analyse_section(llm: BaseChatModel, topic: str, section: Section) -> SectionSentiment:
     """Sentiment of one section. Raises SentimentError (malformed) or provider errors."""
     verdict = _ask(llm, section_system_prompt(), build_section_prompt(topic, section))
-    return SectionSentiment(section_id=section.id, label=verdict.label, justification=_clean(verdict.justification))
+    return SectionSentiment(
+        section_id=section.id,
+        label=verdict.label,
+        justification=_clean(verdict.justification),
+        text_hash=section_hash(section),
+    )
 
 
 def analyse_overall(
@@ -152,8 +165,11 @@ def make_sentiment_node(llm: BaseChatModel | None = None, *, max_workers: int = 
         report = state["report"]
         known = dict(state.get("section_sentiments") or {})
         written = [s for s in report.sections if s.claims]
-        jobs = [s for s in written if s.id not in known]
-        if not jobs and state.get("overall_sentiment") is not None:
+        # Still valid: written sections whose text is unchanged since they were analysed.
+        current = {s.id: known[s.id] for s in written if s.id in known and known[s.id].text_hash == section_hash(s)}
+        jobs = [s for s in written if s.id not in current]  # new or edited
+        stale = [sid for sid in known if sid not in current]  # edited or no longer written
+        if not jobs and not stale and state.get("overall_sentiment") is not None:
             return {}
 
         model = llm
@@ -196,12 +212,16 @@ def make_sentiment_node(llm: BaseChatModel | None = None, *, max_workers: int = 
                     new[section.id] = result
 
         update: dict[str, Any] = {}
-        if new:
-            update["section_sentiments"] = new
-        everything = {**known, **new}
+        # None deletes stale entries (merge_by_id); re-analysed ones replace them.
+        changes: dict[str, SectionSentiment | None] = {**dict.fromkeys(stale), **new}
+        if changes:
+            update["section_sentiments"] = changes
+        everything = {**current, **new}
         missing = [s.id for s in written if s.id not in everything]
         if missing:
             log(None, f"overall sentiment waits for {len(missing)} section(s): {', '.join(missing)}")
+            if changes and state.get("overall_sentiment") is not None:
+                update["overall_sentiment"] = None  # it describes the report before these changes
         else:
             rows = [(s, everything[s.id]) for s in written]
             try:

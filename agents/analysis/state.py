@@ -15,8 +15,10 @@ Fields:
 * `report`: the finished report, read-only. Every result below points back into it
   by section ID, so recommendations stay traceable to report content (brief).
 * `section_sentiments`: per-section sentiment (T027), keyed by `Section.id` and merged
-  by ID like the research state's `sections`, so a re-run within one invocation only
-  redoes what is missing. A new invocation starts from `new_analysis_state`, which
+  by ID like the research state's `sections` (`None` deletes an entry). Each entry
+  keeps `text_hash` (`section_hash()` of the text it was computed from), so a re-run
+  within one invocation redoes only missing or edited sections and drops sections no
+  longer in the report. A new invocation starts from `new_analysis_state`, which
   resets it (see there).
 * `overall_sentiment`: the overall label and justification (T027), or None.
 * `recommendations`: takeaways, opportunities, risks and next steps (T028), or None.
@@ -28,6 +30,7 @@ Fields:
 Checkpointing: build checkpointers with `serde=checkpoint_serde()` from this module.
 """
 
+import hashlib
 from typing import Annotated, Literal
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -38,7 +41,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import TypedDict
 
 from agents.research.state import ErrorRecord, append_items, merge_by_id
-from core.models import Report
+from core.citations import strip_citations
+from core.models import Report, Section
 
 SentimentLabel = Literal["positive", "neutral", "negative"]
 
@@ -53,6 +57,23 @@ class SectionSentiment(_Model):
     section_id: str = Field(min_length=1)
     label: SentimentLabel
     justification: str = Field(min_length=1)
+    text_hash: str = Field(
+        default="",
+        description="section_hash() of the analysed section; empty = unknown, so it is re-analysed.",
+    )
+
+
+def section_text(section: Section) -> str:
+    """The section's claims as plain paragraphs, citation markers removed."""
+    return "\n\n".join(strip_citations(c.text, c.source_ids) for c in section.claims)
+
+
+def section_hash(section: Section) -> str:
+    """sha256 hex of what the sentiment LLM reads for `section` (title + plain text).
+
+    A stored `SectionSentiment.text_hash` that differs means the section was edited.
+    """
+    return hashlib.sha256(f"{section.title}\n\n{section_text(section)}".encode()).hexdigest()
 
 
 class OverallSentiment(_Model):
