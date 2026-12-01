@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from agents.analysis import graph as graph_module
 from agents.analysis import stubs
 from agents.analysis.graph import DEFAULT_NODES, NODE_ORDER, build_analysis_graph, run_analysis
+from agents.analysis.sentiment import sentiment as real_sentiment
 from agents.analysis.state import (
     OverallSentiment,
     RecommendationItem,
@@ -24,6 +25,9 @@ from agents.research.state import ErrorRecord, Outline, OutlineSection, new_rese
 from core.models import Claim, Report, Section, SectionStatus, Source
 
 WHEN = datetime(2026, 11, 30, tzinfo=timezone.utc)
+
+# The real sentiment node needs an LLM; run the graph on the stubs.
+NO_LLM = {"sentiment": stubs.sentiment, "recommendations": stubs.recommendations}
 
 
 def make_report() -> Report:
@@ -110,7 +114,7 @@ def test_compile_report_feeds_the_analysis():
 
 def test_graph_runs_end_to_end_with_stubs():
     report = make_report()
-    result = build_analysis_graph().invoke(new_analysis_state(report))
+    result = build_analysis_graph(NO_LLM).invoke(new_analysis_state(report))
     assert set(result["section_sentiments"]) == {"market", "risks"}
     assert all(s.label == "neutral" for s in result["section_sentiments"].values())
     assert result["overall_sentiment"].label == "neutral"
@@ -150,8 +154,8 @@ def test_section_sentiments_merge_by_id():
     assert {k: v.label for k, v in result["section_sentiments"].items()} == {"market": "positive", "risks": "negative"}
 
 
-def test_default_nodes_are_the_stubs_until_their_tickets():
-    assert DEFAULT_NODES == {"sentiment": stubs.sentiment, "recommendations": stubs.recommendations}
+def test_default_nodes():
+    assert DEFAULT_NODES == {"sentiment": real_sentiment, "recommendations": stubs.recommendations}
 
 
 # ----------------------------------------------------------------- tracing & checkpoint
@@ -180,7 +184,7 @@ def test_run_analysis_rejects_an_empty_report():
 
 def test_checkpointed_run_round_trips():
     checkpointer = InMemorySaver(serde=checkpoint_serde())
-    graph = build_analysis_graph(checkpointer=checkpointer)
+    graph = build_analysis_graph(NO_LLM, checkpointer=checkpointer)
     config = {"configurable": {"thread_id": "a1"}}
     graph.invoke(new_analysis_state(make_report()), config)
     saved = graph.get_state(config).values
