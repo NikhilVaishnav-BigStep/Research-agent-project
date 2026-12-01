@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.types import Overwrite
 from pydantic import ValidationError
 
 from agents.analysis import graph as graph_module
@@ -19,7 +20,7 @@ from agents.analysis.state import (
     new_analysis_state,
 )
 from agents.research.compile import compile_report
-from agents.research.state import Outline, OutlineSection, new_research_state
+from agents.research.state import ErrorRecord, Outline, OutlineSection, new_research_state
 from core.models import Claim, Report, Section, SectionStatus, Source
 
 WHEN = datetime(2026, 11, 30, tzinfo=timezone.utc)
@@ -47,13 +48,13 @@ def make_report() -> Report:
 
 def test_new_analysis_state_sets_every_field():
     report = make_report()
-    assert new_analysis_state(report) == {
-        "report": report,
-        "section_sentiments": {},
-        "overall_sentiment": None,
-        "recommendations": None,
-        "errors": [],
-    }
+    state = new_analysis_state(report)
+    assert set(state) == {"report", "section_sentiments", "overall_sentiment", "recommendations", "errors"}
+    assert state["report"] is report
+    assert state["overall_sentiment"] is None and state["recommendations"] is None
+    # Reduced fields are reset, not merged into an earlier run's values.
+    assert isinstance(state["section_sentiments"], Overwrite) and state["section_sentiments"].value == {}
+    assert isinstance(state["errors"], Overwrite) and state["errors"].value == []
 
 
 def test_report_without_written_sections_is_rejected():
@@ -61,6 +62,22 @@ def test_report_without_written_sections_is_rejected():
         new_analysis_state(Report(topic="t"))
     with pytest.raises(ValueError):
         new_analysis_state(Report(topic="t", sections=[Section(title="Empty")]))
+
+
+def test_recommendations_must_cite_written_report_sections():
+    report = make_report()
+    ok = Recommendations(takeaways=[RecommendationItem(text="Grow", section_ids=["market", "risks"])])
+    assert ok.check_sections(report) is ok
+    bad = Recommendations(
+        risks=[RecommendationItem(text="Grid", section_ids=["risks"])],
+        next_steps=[RecommendationItem(text="Lobby", section_ids=["policy", "market"])],
+    )
+    with pytest.raises(ValueError, match=r"\['policy'\]"):
+        bad.check_sections(report)
+    # A section without claims is not report content either.
+    report.sections.append(Section(title="Empty"))
+    with pytest.raises(ValueError, match="empty"):
+        Recommendations(takeaways=[RecommendationItem(text="x", section_ids=["empty"])]).check_sections(report)
 
 
 def test_models_validate_labels_and_justifications():
@@ -174,8 +191,35 @@ def test_checkpointed_run_round_trips():
     assert isinstance(saved["recommendations"], Recommendations)
 
 
+def test_rerun_on_the_same_thread_drops_stale_results():
+    """After an edit removes a section, its old sentiment and errors must not survive."""
+    calls = []
+
+    def sentiment(state):
+        calls.append(dict(state["section_sentiments"]))
+        sections = {
+            s.id: SectionSentiment(section_id=s.id, label="positive", justification="ok")
+            for s in state["report"].sections
+        }
+        return {"section_sentiments": sections, "errors": [ErrorRecord(node="sentiment", message="run")]}
+
+    graph = build_analysis_graph(
+        {"sentiment": sentiment, "recommendations": stubs.recommendations}, checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "same"}}
+    graph.invoke(new_analysis_state(make_report()), config)
+
+    edited = make_report()
+    edited.sections = [s for s in edited.sections if s.id != "risks"]
+    result = graph.invoke(new_analysis_state(edited), config)
+
+    assert calls[1] == {}  # the second run starts clean
+    assert set(result["section_sentiments"]) == {"market"}
+    assert [e.message for e in result["errors"]] == ["run"]
+
+
 def test_serde_round_trip_and_strict_mode_needs_the_allowlist():
-    state = new_analysis_state(make_report())
+    state = {**new_analysis_state(make_report()), "section_sentiments": {}, "errors": []}
     state["recommendations"] = Recommendations(risks=[RecommendationItem(text="Grid", section_ids=["risks"])])
     serde = checkpoint_serde()
     assert serde.loads_typed(serde.dumps_typed(state)) == state

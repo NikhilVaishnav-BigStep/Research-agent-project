@@ -41,9 +41,19 @@ The brief allows either and asks for a justification (also in `agents/analysis/g
 * `agents/analysis/stubs.py`: offline placeholder nodes (neutral sentiment, empty
   recommendations) until T027/T028; also used by tests.
 
+## Review fixes (PR #25)
+
+* Re-running on the same thread kept stale results (`merge_by_id` kept the sentiment
+  of a section an edit removed, and `errors` accumulated). `new_analysis_state` now
+  returns `section_sentiments=Overwrite({})` and `errors=Overwrite([])`.
+* `RecommendationItem.section_ids` are checked against the report:
+  `Recommendations.check_sections(report)` raises on IDs that are not written sections,
+  and `build_analysis_graph` wraps the recommendations node so its output is checked.
+
 ## Tests
 
 `tests/test_analysis_graph.py`: state shape, empty-report rejection, model validation,
 research -> analysis hand-off via `compile_report`, end-to-end with stubs (report
 unchanged), order and overrides, unknown node names, merge by ID, LangSmith tags,
-checkpoint and serde round trips.
+checkpoint and serde round trips, same-thread re-run drops stale results, recommendation
+section IDs validated (model and graph), recommendations node still receives the config.

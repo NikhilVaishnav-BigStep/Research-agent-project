@@ -15,9 +15,14 @@ Fields:
 * `report`: the finished report, read-only. Every result below points back into it
   by section ID, so recommendations stay traceable to report content (brief).
 * `section_sentiments`: per-section sentiment (T027), keyed by `Section.id` and merged
-  by ID like the research state's `sections`, so a re-run only redoes what is missing.
+  by ID like the research state's `sections`, so a re-run within one invocation only
+  redoes what is missing. A new invocation starts from `new_analysis_state`, which
+  resets it (see there).
 * `overall_sentiment`: the overall label and justification (T027), or None.
 * `recommendations`: takeaways, opportunities, risks and next steps (T028), or None.
+  Every item names the report sections it rests on; `Recommendations.check_sections`
+  rejects IDs that are not written sections of the report, and the graph runs it on
+  whatever the recommendations node returns.
 * `errors`: append-only log of recoverable failures (`[<section id>] ...`).
 
 Checkpointing: build checkpointers with `serde=checkpoint_serde()` from this module.
@@ -26,6 +31,7 @@ Checkpointing: build checkpointers with `serde=checkpoint_serde()` from this mod
 from typing import Annotated, Literal
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.types import Overwrite
 from pydantic import BaseModel, ConfigDict, Field
 
 # typing_extensions (not typing) so pydantic can build the graph's JSON schema on Python 3.11.
@@ -71,6 +77,21 @@ class Recommendations(_Model):
     risks: list[RecommendationItem] = Field(default_factory=list)
     next_steps: list[RecommendationItem] = Field(default_factory=list)
 
+    def items(self) -> list[RecommendationItem]:
+        return [*self.takeaways, *self.opportunities, *self.risks, *self.next_steps]
+
+    def check_sections(self, report: Report) -> "Recommendations":
+        """Return self if every item cites written sections of `report`.
+
+        Raises:
+            ValueError: An item names a section ID the report has no written section for.
+        """
+        known = {s.id for s in report.sections if s.claims}
+        unknown = sorted({i for item in self.items() for i in item.section_ids} - known)
+        if unknown:
+            raise ValueError(f"recommendations cite section(s) not in the report: {unknown}")
+        return self
+
 
 class AnalysisState(TypedDict):
     """State shared by every node of the analysis graph."""
@@ -103,7 +124,13 @@ def checkpoint_serde() -> JsonPlusSerializer:
 
 
 def new_analysis_state(report: Report) -> AnalysisState:
-    """A fresh state for `report`. Always start a run from this.
+    """The graph input for a fresh analysis of `report`. Always start a run from this.
+
+    The reduced fields are wrapped in `Overwrite`, so a new run on a thread that already
+    holds results (e.g. after a section edit) starts clean: without it `merge_by_id`
+    would keep the sentiment of a section the edit removed, and `errors` would carry
+    the previous run's log. Plain fields (`overall_sentiment`, `recommendations`) are
+    replaced by `None` anyway. Read `.value` to inspect a wrapped field directly.
 
     Raises:
         ValueError: The report has no section with claims: there is nothing to analyse
@@ -113,8 +140,8 @@ def new_analysis_state(report: Report) -> AnalysisState:
         raise ValueError("the report has no written sections to analyse")
     return AnalysisState(
         report=report,
-        section_sentiments={},
+        section_sentiments=Overwrite({}),
         overall_sentiment=None,
         recommendations=None,
-        errors=[],
+        errors=Overwrite([]),
     )

@@ -21,19 +21,25 @@ Why a separate graph (the brief asks to justify this):
 * **Separate traces.** Runs are tagged `module:analysis` in LangSmith, so their cost
   and quality can be evaluated apart from research runs.
 
+Each `run_analysis` / `new_analysis_state` input resets the previous results on the
+thread. The recommendations node's output is checked against the report
+(`Recommendations.check_sections`): an item citing an unknown section fails the run.
+
 Nodes run in NODE_ORDER. Sentiment (T027) and recommendations (T028) are stubs from
 agents/analysis/stubs.py until their tickets land. Pass `nodes=` to override any node.
 """
 
+import inspect
 import uuid
 from collections.abc import Callable, Mapping
 from itertools import pairwise
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
 from agents.analysis import stubs
-from agents.analysis.state import AnalysisState, new_analysis_state
+from agents.analysis.state import AnalysisState, Recommendations, new_analysis_state
 from core.models import Report
 from core.tracing import run_config
 
@@ -46,6 +52,20 @@ DEFAULT_NODES: dict[str, NodeFn] = {
     "sentiment": stubs.sentiment,
     "recommendations": stubs.recommendations,
 }
+
+
+def _traceable(node: NodeFn) -> NodeFn:
+    """Wrap the recommendations node so its items must cite sections of the report."""
+    takes_config = "config" in inspect.signature(node).parameters
+
+    def recommendations(state: AnalysisState, config: RunnableConfig) -> dict[str, Any]:
+        update = node(state, config=config) if takes_config else node(state)
+        recs = (update or {}).get("recommendations")
+        if recs is not None:
+            Recommendations.model_validate(recs).check_sections(state["report"])
+        return update
+
+    return recommendations
 
 
 def build_analysis_graph(nodes: Mapping[str, NodeFn] | None = None, *, checkpointer: Any = None):
@@ -66,6 +86,7 @@ def build_analysis_graph(nodes: Mapping[str, NodeFn] | None = None, *, checkpoin
     resolved = {**DEFAULT_NODES, **overrides}
 
     builder = StateGraph(AnalysisState)
+    resolved["recommendations"] = _traceable(resolved["recommendations"])
     for name in NODE_ORDER:
         builder.add_node(name, resolved[name])
     builder.add_edge(START, NODE_ORDER[0])
