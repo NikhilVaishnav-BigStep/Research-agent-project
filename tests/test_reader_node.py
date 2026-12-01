@@ -4,6 +4,8 @@ import threading
 from datetime import datetime, timezone
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Overwrite
 
@@ -254,3 +256,45 @@ def test_rerun_only_retries_unread_sources():
     second = node(state)
     assert fake.calls == ["https://site2.com/page"]
     assert list(second["sources"]) == ["S2"]
+
+
+# ---------------------------------------------------------------- tracing (T043 review)
+
+
+class RunRecorder(BaseCallbackHandler):
+    """Records every chain run the graph's callbacks see, like LangSmith's tracer does."""
+
+    def __init__(self):
+        self.runs: dict = {}  # run_id -> (name, parent_run_id)
+
+    def on_chain_start(self, serialized, inputs, *, run_id, parent_run_id=None, **kwargs):
+        self.runs[run_id] = (kwargs.get("name"), parent_run_id)
+
+    def ancestors(self, run_id):
+        names = []
+        parent = self.runs[run_id][1]
+        while parent in self.runs:
+            names.append(self.runs[parent][0])
+            parent = self.runs[parent][1]
+        return names
+
+
+def test_page_reads_stay_in_the_run_trace():
+    """Page reads made in the reader's worker threads must stay inside the run's trace
+    (callbacks / LangSmith), or T043's system metrics miss them as tool calls."""
+    read = RunnableLambda(lambda url: f"Text of {url}.", name="FAKE_PAGE_READ")
+    recorder = RunRecorder()
+    graph = build_research_graph(
+        {
+            "planner": lambda s: {},
+            "search": lambda s: {},
+            "reader": make_reader_node(read.invoke),
+            "writer": lambda s: {},
+        }
+    )
+    graph.invoke(state_with([src(1), src(2)], {"market": ["S1", "S2"]}), {"callbacks": [recorder]})
+
+    reads = [rid for rid, (name, _) in recorder.runs.items() if name == "FAKE_PAGE_READ"]
+    assert len(reads) == 2  # one per source, both seen by the run's callbacks
+    for rid in reads:
+        assert "reader" in recorder.ancestors(rid)
