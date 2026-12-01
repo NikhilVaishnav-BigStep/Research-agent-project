@@ -341,6 +341,8 @@ def test_default_graph_uses_real_verify():
 
 def test_graph_verifies_drafted_claims_end_to_end():
     def writer(state):
+        if state["sections"]["overview"].status != SectionStatus.PLANNED:
+            return {}  # like the real writer, never redraft (this one ignores T015 rewrites)
         sec = state["sections"]["overview"].model_copy(
             update={
                 "claims": [

@@ -39,7 +39,18 @@ logged every time, so the log shows each failed retry. A section with no readabl
 sources, a malformed or failed LLM answer, or no surviving paragraph is left
 `PLANNED`, so running the node again retries it; later steps must treat a
 `PLANNED` section as unwritten, not as an empty finished one. Sections that are
-already drafted or verified are never rewritten here.
+already drafted or verified are not drafted again.
+
+Verify loop (T015): when verify rejects claims, the gate in agents/research/rewrite.py
+queues a pending `RewriteRequest` in `state["rewrites"]` and routes back here. For
+such a section the writer does not draft from scratch: `rewrite_section` sends the
+rejected claims with verify's reasons (prompt `prompts/rewrite.md`), plus the claims
+verify kept, and adds the corrected paragraphs that pass the same checks as a first
+draft (and don't repeat a kept or rejected paragraph) after the kept claims. The section goes back to `DRAFTED` for verify to check
+again; if nothing usable comes back, it is left as verify left it (the rejected
+claims stay dropped). Every request is marked handled (`pending=False`), whatever
+the outcome. A failed rewrite never fails the run. A pass with queued rewrites does
+only those: `PLANNED` sections without a request are drafted on the next run.
 
 Sections are drafted in parallel with LangChain's `ContextThreadPoolExecutor`, which
 copies the caller's context into each worker, so the LLM calls stay inside the run's
@@ -47,16 +58,17 @@ callbacks and LangSmith trace (T043 system metrics count their calls and tokens)
 
 Failures: `ConfigError` (missing key) is raised before any LLM call. If the LLM call
 fails for some sections but not all, the drafted sections are kept and the failures
-are logged (with a traceback in the module logger); if it fails for every section,
-the first error is raised, so the run fails loudly instead of producing an empty
-report. Programming errors (`AttributeError`, `TypeError`, `LookupError`, ...) are
+are logged (with a traceback in the module logger); if it fails for every section on
+a drafting pass, the first error is raised, so the run fails loudly instead of
+producing an empty report. A rewrite pass (verify loop) never raises for a failed
+call: the report already has its verified sections. Programming errors (`AttributeError`, `TypeError`, `LookupError`, ...) are
 never treated as a failed LLM call: they always propagate.
 """
 
 import html
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any
 
@@ -71,8 +83,8 @@ from pydantic import BaseModel, Field, ValidationError
 from agents.research.prompting import escape_attr as _esc_attr
 from agents.research.prompting import escape_text as _esc
 from agents.research.prompting import one_line as _one_line
-from agents.research.state import ErrorRecord, ResearchState
-from core.citations import rewrite_citations
+from agents.research.state import ClaimVerification, ErrorRecord, ResearchState, RewriteRequest
+from core.citations import rewrite_citations, strip_citations
 from core.config import PROJECT_ROOT
 from core.models import Claim, Section, SectionStatus, Source
 
@@ -80,6 +92,7 @@ logger = logging.getLogger(__name__)
 
 NODE_NAME = "writer"
 PROMPT_PATH = PROJECT_ROOT / "prompts" / "writer.md"
+REWRITE_PROMPT_PATH = PROJECT_ROOT / "prompts" / "rewrite.md"
 MAX_WORKERS = 2  # sections drafted in parallel; kept low for free-tier rate limits
 # Sources given to the LLM per section, in search order. With the reader's 6,000-char
 # cap this bounds a prompt at ~36k chars (~9k tokens); search can return up to 20.
@@ -114,6 +127,22 @@ class SectionDraft(BaseModel):
     )
 
 
+class RewriteDraft(BaseModel):
+    """Corrected versions of the paragraphs verify rejected in one section (T015)."""
+
+    paragraphs: list[str] = Field(
+        default_factory=list,
+        description=(
+            "One corrected paragraph per rejected paragraph that the passages support, each"
+            " with inline citation markers such as [S1] or [S1, S3]. Empty if none is supported."
+        ),
+    )
+    gaps: list[str] = Field(
+        default_factory=list,
+        description="Rejected statements the passages do not support, as short phrases.",
+    )
+
+
 class WriterError(Exception):
     """The LLM did not return a usable draft for a section."""
 
@@ -121,6 +150,11 @@ class WriterError(Exception):
 @lru_cache
 def load_system_prompt() -> str:
     return PROMPT_PATH.read_text(encoding="utf-8").strip()
+
+
+@lru_cache
+def load_rewrite_prompt() -> str:
+    return REWRITE_PROMPT_PATH.read_text(encoding="utf-8").strip()
 
 
 def readable_sources(state: ResearchState, section_id: str) -> list[Source]:
@@ -170,6 +204,35 @@ def build_prompt(
     )
 
 
+def build_rewrite_prompt(
+    topic: str,
+    section: Section,
+    subtopics: Sequence[str],
+    sources: Sequence[Source],
+    rejected: Sequence[ClaimVerification],
+) -> str:
+    """User message for rewriting a section's rejected claims (T015): the writer's
+    prompt plus the claims verify kept (`<kept>`, not to be repeated) and the rejected
+    ones with verify's reason and unsupported statements (`<rejected>`). Claim texts
+    and reasons are model output, so they are escaped like page text."""
+    kept = "\n".join(f"- {_esc(_one_line(c.text))}" for c in section.claims) or "- (none)"
+    blocks = []
+    for number, claim in enumerate(rejected, start=1):
+        parts = "\n".join(f"- {_esc(_one_line(p))}" for p in claim.unsupported_parts) or "- (not given)"
+        blocks.append(
+            f'<paragraph number="{number}" verdict="{_esc_attr(claim.label)}">\n'
+            f"text: {_esc(_one_line(claim.text))}\n"
+            f"reason: {_esc(_one_line(claim.reason))}\n"
+            f"unsupported statements:\n{parts}\n</paragraph>"
+        )
+    return (
+        build_prompt(topic, section, subtopics, sources)
+        + f"\n\n<kept>\n{kept}\n</kept>\n\n<rejected>\n"
+        + "\n".join(blocks)
+        + "\n</rejected>"
+    )
+
+
 def check_paragraph(text: str, allowed_ids: set[str]) -> tuple[Claim | None, str | None]:
     """Turn one drafted paragraph into a Claim, or explain why it is dropped.
 
@@ -204,15 +267,40 @@ def check_paragraph(text: str, allowed_ids: set[str]) -> tuple[Claim | None, str
     return Claim(text=cleaned, source_ids=cited), None
 
 
-def _draft(llm: BaseChatModel, prompt: str) -> SectionDraft:
-    messages = [SystemMessage(load_system_prompt()), HumanMessage(prompt)]
+def _draft(
+    llm: BaseChatModel,
+    prompt: str,
+    *,
+    system: str | None = None,
+    schema: type[SectionDraft] | type[RewriteDraft] = SectionDraft,
+) -> SectionDraft | RewriteDraft:
+    messages = [SystemMessage(system or load_system_prompt()), HumanMessage(prompt)]
     try:
-        result = llm.with_structured_output(SectionDraft).invoke(messages)
+        result = llm.with_structured_output(schema).invoke(messages)
         if result is None:  # tool-calling parsers return None when the model answers in prose
             raise WriterError(f"{_MALFORMED} no structured draft")
-        return result if isinstance(result, SectionDraft) else SectionDraft.model_validate(result)
+        return result if isinstance(result, schema) else schema.model_validate(result)
     except (ValidationError, OutputParserException) as exc:
         raise WriterError(f"{_MALFORMED} a malformed draft: {exc}") from exc
+
+
+def _check_draft(
+    draft: SectionDraft | RewriteDraft, sources: Sequence[Source], log: Callable[[str], None]
+) -> list[Claim]:
+    """The draft's paragraphs that pass `check_paragraph`; drops and gaps are logged."""
+    allowed = {s.id for s in sources}
+    claims: list[Claim] = []
+    for paragraph in draft.paragraphs:
+        claim, reason = check_paragraph(paragraph, allowed)
+        if claim is not None:
+            claims.append(claim)
+        elif reason:
+            log(reason)
+    for gap in draft.gaps:
+        gap = _one_line(decode_entities(gap)[0])
+        if gap:
+            log(f"gap: {gap}")
+    return claims
 
 
 def write_section(
@@ -238,22 +326,66 @@ def write_section(
         log(str(exc))
         return None, errors
 
-    allowed = {s.id for s in sources}
-    claims: list[Claim] = []
-    for paragraph in draft.paragraphs:
-        claim, reason = check_paragraph(paragraph, allowed)
-        if claim is not None:
-            claims.append(claim)
-        elif reason:
-            log(reason)
-    for gap in draft.gaps:
-        gap = _one_line(decode_entities(gap)[0])
-        if gap:
-            log(f"gap: {gap}")
-
+    claims = _check_draft(draft, sources, log)
     if not claims:
         log("no cited paragraphs; section left unwritten")
         return None, errors
+    return section.model_copy(update={"claims": claims, "status": SectionStatus.DRAFTED}), errors
+
+
+def _plain(text: str) -> str:
+    """Claim text without citation markers, whitespace-collapsed and case-folded."""
+    return _one_line(strip_citations(text)).casefold()
+
+
+def rewrite_section(
+    llm: BaseChatModel,
+    topic: str,
+    section: Section,
+    subtopics: Sequence[str],
+    sources: Sequence[Source],
+    request: RewriteRequest,
+) -> tuple[Section | None, list[ErrorRecord]]:
+    """Rewrite the claims verify rejected in one section (T015 verify loop).
+
+    The LLM gets the section's readable sources, the claims verify kept and the
+    rejected ones with verify's reasons, and returns corrected paragraphs. These go
+    through the same checks as a first draft (`check_paragraph`). The kept claims plus
+    the new ones become the section's claims and it goes back to `DRAFTED`, so verify
+    checks it again. Returns None (section unchanged, the rejected claims stay
+    dropped) if no corrected paragraph survives. Provider errors propagate.
+    """
+    errors: list[ErrorRecord] = []
+
+    def log(message: str) -> None:
+        errors.append(ErrorRecord(node=NODE_NAME, message=f"[{section.id}] {message}"))
+
+    count = len(request.rejected)
+    log(f"rewriting {count} rejected claim(s) (attempt {request.attempt})")
+    prompt = build_rewrite_prompt(topic, section, subtopics, sources, request.rejected)
+    try:
+        draft = _draft(llm, prompt, system=load_rewrite_prompt(), schema=RewriteDraft)
+    except WriterError as exc:
+        log(f"{exc}; {count} rejected claim(s) stay dropped")
+        return None, errors
+
+    # Compared without markers or case, so a re-cited copy still counts as a repeat.
+    kept_texts = {_plain(claim.text) for claim in section.claims}
+    rejected_texts = {_plain(claim.text) for claim in request.rejected}
+    new_claims = []
+    for claim in _check_draft(draft, sources, log):
+        text = _plain(claim.text)
+        if text in kept_texts:
+            log("rewritten paragraph repeats a kept one; dropped")
+        elif text in rejected_texts:
+            log("rewritten paragraph repeats a rejected one unchanged; dropped")
+        else:
+            kept_texts.add(text)
+            new_claims.append(claim)
+    if not new_claims:
+        log(f"rewrite gave no cited paragraph; {count} rejected claim(s) stay dropped")
+        return None, errors
+    claims = [*section.claims, *new_claims]
     return section.model_copy(update={"claims": claims, "status": SectionStatus.DRAFTED}), errors
 
 
@@ -288,30 +420,46 @@ def make_writer_node(
     def writer(state: ResearchState) -> dict[str, Any]:
         outline = state.get("outline")
         subtopics = {s.id: s.subtopics for s in outline.sections} if outline else {}
+        sections = state["sections"]
+        # Rewrite requests from the verify loop (T015) that the writer hasn't handled yet.
+        requests = {
+            sid: request
+            for sid, request in (state.get("rewrites") or {}).items()
+            if request.pending and sid in sections
+        }
         errors: list[ErrorRecord] = []
-        jobs: list[tuple[Section, list[Source]]] = []
-        for section in state["sections"].values():
-            if section.status != SectionStatus.PLANNED:
+        jobs: list[tuple[Section, list[Source], RewriteRequest | None]] = []
+        for section in sections.values():
+            request = requests.get(section.id)
+            # A verify-loop pass (rewrites queued) only rewrites; fresh drafts wait for the
+            # next run, so the loop can't start new first rounds (T015).
+            if request is None and (requests or section.status != SectionStatus.PLANNED):
                 continue
             sources = readable_sources(state, section.id)
             if not sources:
-                message = f"[{section.id}] no readable sources; section left unwritten"
+                outcome = (
+                    "section left unwritten"
+                    if request is None
+                    else f"{len(request.rejected)} rejected claim(s) stay dropped"
+                )
+                message = f"[{section.id}] no readable sources; {outcome}"
                 errors.append(ErrorRecord(node=NODE_NAME, message=message))
                 continue
-            jobs.append((section, sources[:max_sources]))
+            jobs.append((section, sources[:max_sources], request))
 
-        drafted: dict[str, Section] = {}
+        written_sections: dict[str, Section] = {}
         if jobs:
             from core.llm import get_llm  # here so importing this module needs no API key
 
             model = llm if llm is not None else get_llm()
 
-            def run(job: tuple[Section, list[Source]]):
-                section, sources = job
+            def run(job: tuple[Section, list[Source], RewriteRequest | None]):
+                section, sources, request = job
+                topics = subtopics.get(section.id, [])
                 try:
-                    return write_section(
-                        model, state["topic"], section, subtopics.get(section.id, []), sources
-                    )
+                    if request is None:
+                        return write_section(model, state["topic"], section, topics, sources)
+                    return rewrite_section(model, state["topic"], section, topics, sources, request)
                 except _BUG_TYPES:
                     raise  # a bug in our code, not a failed LLM call
                 except Exception as exc:  # provider error for this section only; see below
@@ -321,26 +469,37 @@ def make_writer_node(
             with ContextThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
                 results = list(pool.map(run, jobs))
 
-            failures = [r for r in results if isinstance(r, Exception)]
-            if len(failures) == len(jobs):
-                raise failures[0]  # nothing could be written: fail loudly
-            for (section, _), result in zip(jobs, results, strict=True):
+            # Only first drafts can fail the run: a failed rewrite leaves the verified
+            # claims in place and its rejected claims dropped, which is a usable report.
+            if not requests and all(isinstance(r, Exception) for r in results):
+                raise results[0]  # nothing could be written: fail loudly
+            for (section, _, request), result in zip(jobs, results, strict=True):
                 if isinstance(result, Exception):
+                    outcome = (
+                        "section left unwritten"
+                        if request is None
+                        else f"{len(request.rejected)} rejected claim(s) stay dropped"
+                    )
                     message = (
                         f"[{section.id}] {_CALL_FAILED} ({type(result).__name__}: {result});"
-                        " section left unwritten"
+                        f" {outcome}"
                     )
                     errors.append(ErrorRecord(node=NODE_NAME, message=message))
                     continue
                 written, section_errors = result
                 errors.extend(section_errors)
                 if written is not None:
-                    drafted[section.id] = written
+                    written_sections[section.id] = written
 
         update: dict[str, Any] = {}
-        if drafted:
-            update["sections"] = drafted
-            update["version"] = 1  # drafted text is report content
+        if written_sections:
+            update["sections"] = written_sections
+            update["version"] = 1  # drafted or rewritten text is report content
+        if requests:
+            # Handled, whatever the outcome; the gate never re-queues past MAX_REWRITES.
+            update["rewrites"] = {
+                sid: request.model_copy(update={"pending": False}) for sid, request in requests.items()
+            }
         fresh = _new_entries(state, errors)
         if fresh:
             update["errors"] = fresh
