@@ -16,8 +16,9 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from pydantic import ValidationError
 
-from api.schemas import DecisionResponse, RunResponse, StartResponse
+from api.schemas import DecisionResponse, ErrorResponse, RunResponse, StartResponse
 from core.config import get_settings
 
 # Starting a run waits for the planner's LLM call, so allow well over a normal request.
@@ -25,22 +26,25 @@ TIMEOUT = httpx.Timeout(10.0, read=180.0)
 
 
 class ApiError(Exception):
-    """The API call failed; `str(exc)` is a user-facing message."""
+    """The API call failed; `str(exc)` is a user-facing message, `code` the API's error code."""
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    def __init__(self, message: str, status_code: int | None = None, code: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.code = code
 
 
-def _detail(response: httpx.Response) -> str:
-    """The API's error message (`{"detail": ...}`), or the HTTP reason as a fallback."""
+def _error(response: httpx.Response) -> ApiError:
+    """ApiError from the API's error body `{"error": {"code", "message", "fields"}}` (api/errors.py),
+    falling back to the HTTP reason when the body is not in that format."""
     try:
-        detail = response.json().get("detail")
-    except (ValueError, AttributeError):
-        detail = None
-    if isinstance(detail, list):  # FastAPI validation errors (422)
-        detail = "; ".join(str(err.get("msg", err)) if isinstance(err, dict) else str(err) for err in detail)
-    return str(detail or response.reason_phrase or "request failed")
+        body = ErrorResponse.model_validate(response.json()).error
+    except (ValueError, ValidationError):
+        return ApiError(response.reason_phrase or "request failed", response.status_code)
+    message = body.message
+    if body.fields:  # 422: say which field is wrong
+        message += " " + "; ".join(f"{'.'.join(map(str, f.loc))}: {f.message}" for f in body.fields)
+    return ApiError(message, response.status_code, body.code)
 
 
 class ResearchClient:
@@ -63,7 +67,7 @@ class ResearchClient:
                 "Start it with `uv run uvicorn api.main:app`."
             ) from exc
         if response.status_code >= 400:
-            raise ApiError(_detail(response), response.status_code)
+            raise _error(response)
         return response.json()
 
     def start(self, topic: str) -> StartResponse:

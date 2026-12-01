@@ -30,5 +30,6 @@ def progress(run: RunResponse) -> tuple[float, str]:
         return 1.0, f"Done: {done} of {total} sections written."
     share = STARTED + (1 - STARTED) * done / total if total else STARTED
     if run.status == "failed":
-        return share, f"Failed after {done} of {total} sections: {run.error or 'unknown error'}"
+        reason = run.error.message if run.error else "unknown error"
+        return share, f"Failed after {done} of {total} sections: {reason}"
     return share, f"Researching: {done} of {total} sections written (searching, reading, writing, verifying)."

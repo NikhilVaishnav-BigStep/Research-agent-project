@@ -12,7 +12,7 @@ from agents.research.graph import build_research_graph
 from agents.research.state import ErrorRecord, Outline, OutlineSection
 from api.main import create_app
 from api.runs import ResearchRuns
-from api.schemas import DecisionResponse, RunResponse, StartResponse
+from api.schemas import DecisionResponse, ErrorDetail, RunResponse, StartResponse
 from core.config import PROJECT_ROOT, Settings, get_settings
 from core.markdown import render_markdown
 from core.models import Claim, Report, Section, SectionStatus, Source
@@ -78,11 +78,19 @@ def test_client_raises_api_error_messages():
     client = api_client()
     with pytest.raises(ApiError, match="research run not found") as exc:
         client.get("no-such-run")
-    assert exc.value.status_code == 404
+    assert (exc.value.status_code, exc.value.code) == (404, "NOT_FOUND")
 
-    with pytest.raises(ApiError) as exc:
-        client.start("   ")  # blank topic -> 422 validation error
-    assert exc.value.status_code == 422 and str(exc.value)
+    with pytest.raises(ApiError, match="topic") as exc:
+        client.start("   ")  # blank topic -> 422; the message names the field
+    assert (exc.value.status_code, exc.value.code) == (422, "VALIDATION_ERROR")
+
+
+def test_client_falls_back_to_http_reason_for_unknown_error_bodies():
+    transport = httpx.MockTransport(lambda request: httpx.Response(502, text="<html>Bad gateway</html>"))
+    client = ResearchClient("http://x", http=httpx.Client(base_url="http://x", transport=transport))
+    with pytest.raises(ApiError, match="Bad Gateway") as exc:
+        client.get("t-1")
+    assert (exc.value.status_code, exc.value.code) == (502, None)
 
 
 def test_client_reports_unreachable_api():
@@ -100,7 +108,7 @@ def test_client_keeps_thread_id_in_one_path_segment():
 
     def record(request):
         seen.append(request.url.raw_path)
-        return httpx.Response(404, json={"detail": "research run not found"})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "research run not found"}})
 
     client = ResearchClient("http://x", http=httpx.Client(base_url="http://x", transport=httpx.MockTransport(record)))
     with pytest.raises(ApiError):
@@ -130,7 +138,8 @@ def test_progress_per_status():
     value, label = progress(run_response("running", written=1))
     assert value == pytest.approx(0.55) and "1 of 2 sections" in label
     assert progress(run_response("completed")) == (1.0, "Done: 2 of 2 sections written.")
-    value, label = progress(run_response("failed", written=1, error="The run failed."))
+    failed = ErrorDetail(code="RUN_FAILED", message="The run failed.")
+    value, label = progress(run_response("failed", written=1, error=failed))
     assert value == pytest.approx(0.55) and label.endswith("The run failed.")
 
 

@@ -78,4 +78,4 @@ elif run.status == "running":
 elif run.status == "completed":
     st.success("The report is ready. Open the **Report** page in the sidebar.")
 else:
-    st.error(run.error or "The run failed.")
+    st.error(run.error.message if run.error else "The run failed.")

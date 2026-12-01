@@ -30,7 +30,7 @@ if run.status != "completed":
     value, label = progress(run)
     st.progress(value, text=label)
 if run.error:
-    st.error(run.error)
+    st.error(run.error.message)
 
 written = run.report is not None and any(section.claims for section in run.report.sections)
 if run.report is None or (not written and run.status != "completed"):
