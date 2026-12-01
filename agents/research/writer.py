@@ -3,15 +3,24 @@
 For every section still `PLANNED`, the node gives the LLM (from `core.llm.get_llm()`)
 the section's outline entry and the text of its *readable* sources (those listed in
 `state["section_sources"]` whose `Source.content` is non-empty), each tagged with its
-source ID. The system prompt is `prompts/writer.md`. All prompt fields are
-HTML-escaped, so fetched page text cannot close a tag and pose as instructions or
-as another source.
+source ID (at most MAX_SOURCES_PER_PROMPT of them, in search order, to bound the
+prompt size). The system prompt is `prompts/writer.md`. `<` and `>` in every prompt
+field (and `"` in attributes) are escaped, so fetched page text cannot close a tag
+and pose as instructions or as another source; `&` and `'` are left as they are so
+the model never sees entities like `&amp;` it could copy. Single-line fields (topic,
+title, description, subtopics) have their newlines collapsed so they can't forge a
+`title:` line. As a safety net, complete HTML entities in the model's paragraphs and
+gaps are decoded (repeatedly, so double-encoding is caught) before they are checked;
+a paragraph still holding encoded markup after that is dropped. Claim text is plain
+text and may contain `<` or `>`: whatever renders it (API/UI) must escape it.
 
 The LLM returns paragraphs with inline citation markers (`[S1]`, `[S1, S3]`) and a
 list of gaps. Every paragraph is then checked in code:
 
 * A paragraph containing a URL is dropped (`http(s)://...`, `www....` or a bare
-  `domain.tld/path`; a bare name like "Amazon.com" without a path is allowed).
+  `domain.tld/path`; a bare name like "Amazon.com" without a path is allowed). The
+  bare-domain rule can over-match prose shaped like a path, e.g. "Node.js/Express";
+  such a paragraph is dropped and logged.
 * Markers citing an ID that was not given for this section are removed. Markers are
   matched against the section's actual source IDs, so any ID format works.
 * A paragraph left without any valid marker is dropped.
@@ -24,18 +33,24 @@ source that was actually given for its section, and contains no URL. It does
 (T014). A marker covers its whole paragraph.
 
 Everything dropped, and every gap the LLM reports, is logged to `errors` as
-`[<section id>] ...` (an entry already in the log is not added again on a retry).
-A section with no readable sources, a malformed or failed LLM answer, or no
-surviving paragraph is left `PLANNED`, so running the node again retries it.
-Sections that are already drafted or verified are never rewritten here.
+`[<section id>] ...`. On a retry, gap and drop lines already in the log are not
+added again, but a failed LLM attempt (malformed answer or provider error) is
+logged every time, so the log shows each failed retry. A section with no readable
+sources, a malformed or failed LLM answer, or no surviving paragraph is left
+`PLANNED`, so running the node again retries it; later steps must treat a
+`PLANNED` section as unwritten, not as an empty finished one. Sections that are
+already drafted or verified are never rewritten here.
 
 Failures: `ConfigError` (missing key) is raised before any LLM call. If the LLM call
 fails for some sections but not all, the drafted sections are kept and the failures
-are logged; if it fails for every section, the first error is raised, so the run
-fails loudly instead of producing an empty report.
+are logged (with a traceback in the module logger); if it fails for every section,
+the first error is raised, so the run fails loudly instead of producing an empty
+report. Programming errors (`AttributeError`, `TypeError`, `LookupError`, ...) are
+never treated as a failed LLM call: they always propagate.
 """
 
 import html
+import logging
 import re
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -51,9 +66,25 @@ from agents.research.state import ErrorRecord, ResearchState
 from core.config import PROJECT_ROOT
 from core.models import Claim, Section, SectionStatus, Source
 
+logger = logging.getLogger(__name__)
+
 NODE_NAME = "writer"
 PROMPT_PATH = PROJECT_ROOT / "prompts" / "writer.md"
-MAX_WORKERS = 4  # sections drafted in parallel
+MAX_WORKERS = 2  # sections drafted in parallel; kept low for free-tier rate limits
+# Sources given to the LLM per section, in search order. With the reader's 6,000-char
+# cap this bounds a prompt at ~36k chars (~9k tokens); search can return up to 20.
+MAX_SOURCES_PER_PROMPT = 6
+# Exceptions that mean a bug in our code, not a failed LLM call: always re-raised. A few
+# library config/misuse errors subclass these (e.g. urllib3's ProxySchemeUnknown is an
+# AssertionError, google.auth's InvalidType a TypeError); they propagate on purpose.
+_BUG_TYPES = (AttributeError, TypeError, NameError, LookupError, AssertionError, ImportError)
+# A complete HTML entity (`&amp;`, `&#39;`, `&#x27;`). Legacy forms without `;` are not
+# decoded, so ordinary text like "Tom&notes" or "R&D" is left alone.
+_ENTITY = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+_MAX_DECODE_PASSES = 5
+# Log lines for a failed LLM attempt; these are logged on every retry, never de-duplicated.
+_CALL_FAILED = "LLM call failed"
+_MALFORMED = "LLM returned"
 
 # Marker ids the model might write even when they were not given to it, so they
 # can be recognised and stripped: the search node's short ids and core's src_ ids.
@@ -95,9 +126,36 @@ def readable_sources(state: ResearchState, section_id: str) -> list[Source]:
     return [s for s in found if s is not None and s.content.strip()]
 
 
+def _decode_entity(match: re.Match[str]) -> str:
+    return html.unescape(match.group())
+
+
+def decode_entities(text: str) -> tuple[str, bool]:
+    """Decode complete HTML entities the model may have copied, repeatedly, so
+    double-encoded text (`&amp;#91;`) is decoded too. Returns the text and whether it
+    is clean: False if decodable entities still remain after MAX passes."""
+    for _ in range(_MAX_DECODE_PASSES):
+        decoded = _ENTITY.sub(_decode_entity, text)
+        if decoded == text:
+            return text, True
+        text = decoded
+    return text, _ENTITY.sub(_decode_entity, text) == text
+
+
+def _one_line(text: str) -> str:
+    """Collapse whitespace so a field can't start a new `title:`-style line in the prompt."""
+    return " ".join(text.split())
+
+
 def _esc(text: str) -> str:
-    """Escape untrusted text for the tagged prompt (`<`, `>`, `&`, quotes)."""
-    return html.escape(text, quote=True)
+    """Escape untrusted text so it can't open or close a prompt tag. Only `<` and `>`:
+    escaping `&` or `'` would show the model entities (`&amp;`) it might copy."""
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _esc_attr(text: str) -> str:
+    """Like `_esc`, plus `"` so the text can't end a quoted attribute."""
+    return _esc(text).replace('"', "&quot;")
 
 
 def build_prompt(
@@ -106,14 +164,16 @@ def build_prompt(
     """User message for one section. Fields are tagged and escaped so source text can't
     pose as instructions or as another source. URLs are deliberately left out: the
     model has nothing to copy them from."""
-    subtopic_lines = "\n".join(f"- {_esc(s)}" for s in subtopics) or "- (none listed)"
+    subtopic_lines = "\n".join(f"- {_esc(_one_line(s))}" for s in subtopics) or "- (none listed)"
     source_blocks = "\n".join(
-        f'<source id="{_esc(s.id)}" title="{_esc(s.title)}">\n{_esc(s.content.strip())}\n</source>'
+        f'<source id="{_esc_attr(s.id)}" title="{_esc_attr(s.title)}">\n'
+        f"{_esc(s.content.strip())}\n</source>"
         for s in sources
     )
     return (
-        f"<topic>{_esc(topic)}</topic>\n\n"
-        f"<section>\ntitle: {_esc(section.title)}\ndescription: {_esc(section.description)}\n"
+        f"<topic>{_esc(_one_line(topic))}</topic>\n\n"
+        f"<section>\ntitle: {_esc(_one_line(section.title))}\n"
+        f"description: {_esc(_one_line(section.description))}\n"
         f"subtopics:\n{subtopic_lines}\n</section>\n\n"
         f"<sources>\n{source_blocks}\n</sources>"
     )
@@ -130,11 +190,16 @@ def check_paragraph(text: str, allowed_ids: set[str]) -> tuple[Claim | None, str
     """Turn one drafted paragraph into a Claim, or explain why it is dropped.
 
     Returns `(claim, None)` for a kept paragraph (unknown markers removed) and
-    `(None, reason)` for a dropped one. `Claim` de-duplicates repeated ids.
+    `(None, reason)` for a dropped one. `Claim` de-duplicates repeated ids. Complete
+    HTML entities the model copied (`R&amp;D`, `India&#x27;s`, or double-encoded
+    `&amp;#91;`) are decoded first, so the URL and marker checks see the real text.
     """
-    text = " ".join(text.split())
+    text, clean = decode_entities(text)
+    text = _one_line(text)
     if not text:
         return None, None
+    if not clean:
+        return None, "paragraph contains encoded markup; dropped"
     if _URL.search(text):
         return None, "paragraph contains a URL; dropped"
 
@@ -161,10 +226,10 @@ def _draft(llm: BaseChatModel, prompt: str) -> SectionDraft:
     try:
         result = llm.with_structured_output(SectionDraft).invoke(messages)
         if result is None:  # tool-calling parsers return None when the model answers in prose
-            raise WriterError("LLM returned no structured draft")
+            raise WriterError(f"{_MALFORMED} no structured draft")
         return result if isinstance(result, SectionDraft) else SectionDraft.model_validate(result)
     except (ValidationError, OutputParserException) as exc:
-        raise WriterError(f"LLM returned a malformed draft: {exc}") from exc
+        raise WriterError(f"{_MALFORMED} a malformed draft: {exc}") from exc
 
 
 def write_section(
@@ -199,8 +264,9 @@ def write_section(
         elif reason:
             log(reason)
     for gap in draft.gaps:
-        if gap.strip():
-            log(f"gap: {' '.join(gap.split())}")
+        gap = _one_line(decode_entities(gap)[0])
+        if gap:
+            log(f"gap: {gap}")
 
     if not claims:
         log("no cited paragraphs; section left unwritten")
@@ -208,21 +274,33 @@ def write_section(
     return section.model_copy(update={"claims": claims, "status": SectionStatus.DRAFTED}), errors
 
 
+def _is_attempt_failure(entry: ErrorRecord) -> bool:
+    """A failed LLM attempt: `[<section id>] LLM call failed ...` / `... LLM returned ...`."""
+    detail = entry.message.split("] ", 1)[-1]
+    return detail.startswith((_CALL_FAILED, _MALFORMED))
+
+
 def _new_entries(state: ResearchState, errors: list[ErrorRecord]) -> list[ErrorRecord]:
-    """Drop entries already in the log from an earlier run, so a section that stays
-    planned doesn't add the same lines on every retry. Repeats within this run are
-    kept (two dropped paragraphs are two entries)."""
+    """Drop gap/drop lines already in the log from an earlier run, so a section that
+    stays planned doesn't add them on every retry. Failed LLM attempts are always
+    kept, so the log shows that a retry failed again. Repeats within this run are
+    kept too (two dropped paragraphs are two entries)."""
     seen = {(e.node, e.message) for e in state.get("errors") or []}
-    return [e for e in errors if (e.node, e.message) not in seen]
+    return [e for e in errors if _is_attempt_failure(e) or (e.node, e.message) not in seen]
 
 
-def make_writer_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX_WORKERS):
+def make_writer_node(
+    llm: BaseChatModel | None = None,
+    *,
+    max_workers: int = MAX_WORKERS,
+    max_sources: int = MAX_SOURCES_PER_PROMPT,
+):
     """Writer node bound to `llm`.
 
     The default is `get_llm()`, created only when a section actually needs writing.
     """
-    if max_workers < 1:
-        raise ValueError("max_workers must be at least 1")
+    if max_workers < 1 or max_sources < 1:
+        raise ValueError("max_workers and max_sources must be at least 1")
 
     def writer(state: ResearchState) -> dict[str, Any]:
         outline = state.get("outline")
@@ -237,7 +315,7 @@ def make_writer_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
                 message = f"[{section.id}] no readable sources; section left unwritten"
                 errors.append(ErrorRecord(node=NODE_NAME, message=message))
                 continue
-            jobs.append((section, sources))
+            jobs.append((section, sources[:max_sources]))
 
         drafted: dict[str, Section] = {}
         if jobs:
@@ -251,7 +329,10 @@ def make_writer_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
                     return write_section(
                         model, state["topic"], section, subtopics.get(section.id, []), sources
                     )
+                except _BUG_TYPES:
+                    raise  # a bug in our code, not a failed LLM call
                 except Exception as exc:  # provider error for this section only; see below
+                    logger.warning("Writer LLM call failed for %s", section.id, exc_info=True)
                     return exc
 
             with ThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
@@ -263,7 +344,7 @@ def make_writer_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
             for (section, _), result in zip(jobs, results, strict=True):
                 if isinstance(result, Exception):
                     message = (
-                        f"[{section.id}] LLM call failed ({type(result).__name__}: {result});"
+                        f"[{section.id}] {_CALL_FAILED} ({type(result).__name__}: {result});"
                         " section left unwritten"
                     )
                     errors.append(ErrorRecord(node=NODE_NAME, message=message))
