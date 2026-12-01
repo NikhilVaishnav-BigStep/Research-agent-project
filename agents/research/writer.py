@@ -56,7 +56,7 @@ never treated as a failed LLM call: they always propagate.
 import html
 import logging
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from functools import lru_cache
 from typing import Any
 
@@ -69,6 +69,7 @@ from langchain_core.runnables.config import ContextThreadPoolExecutor
 from pydantic import BaseModel, Field, ValidationError
 
 from agents.research.state import ErrorRecord, ResearchState
+from core.citations import rewrite_citations
 from core.config import PROJECT_ROOT
 from core.models import Claim, Section, SectionStatus, Source
 
@@ -92,9 +93,6 @@ _MAX_DECODE_PASSES = 5
 _CALL_FAILED = "LLM call failed"
 _MALFORMED = "LLM returned"
 
-# Marker ids the model might write even when they were not given to it, so they
-# can be recognised and stripped: the search node's short ids and core's src_ ids.
-_GENERIC_ID = r"S\d+|src_[0-9a-f]+"
 # A URL: scheme, "www.", or a bare domain followed by a path ("example.com/report").
 _URL = re.compile(r"https?://|www\.|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/", re.IGNORECASE)
 
@@ -185,13 +183,6 @@ def build_prompt(
     )
 
 
-def _marker_pattern(allowed_ids: Iterable[str]) -> re.Pattern[str]:
-    """`[ID]` / `[ID, ID]` markers, where an ID is one of `allowed_ids` or a generic id."""
-    alternatives = [re.escape(i) for i in sorted(allowed_ids, key=len, reverse=True)]
-    token = "(?:" + "|".join([*alternatives, _GENERIC_ID]) + ")"
-    return re.compile(rf"\[\s*({token}(?:\s*,\s*{token})*)\s*\]")
-
-
 def check_paragraph(text: str, allowed_ids: set[str]) -> tuple[Claim | None, str | None]:
     """Turn one drafted paragraph into a Claim, or explain why it is dropped.
 
@@ -212,15 +203,14 @@ def check_paragraph(text: str, allowed_ids: set[str]) -> tuple[Claim | None, str
     cited: list[str] = []
     unknown: list[str] = []
 
-    def keep_known(match: re.Match[str]) -> str:
-        ids = [i.strip() for i in match.group(1).split(",")]
+    def keep_known(ids: list[str]) -> list[str]:
+        # Markers citing ids from other sections (or generic ids never given) are removed.
         known = [i for i in ids if i in allowed_ids]
         unknown.extend(i for i in ids if i not in allowed_ids)
         cited.extend(known)
-        return f"[{', '.join(known)}]" if known else ""
+        return known
 
-    cleaned = " ".join(_marker_pattern(allowed_ids).sub(keep_known, text).split())
-    cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)  # tidy space left by a removed marker
+    cleaned = rewrite_citations(text, keep_known, allowed_ids)
     if not cited:
         why = f"cites unknown source(s) {sorted(set(unknown))}" if unknown else "has no citation"
         return None, f"paragraph {why}; dropped"
