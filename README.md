@@ -138,7 +138,7 @@ curl -i -X POST http://127.0.0.1:8000/research \
 # {"thread_id": "<thread_id>", "status": "awaiting_approval", "outline": {...}}
 ```
 
-**2. Approve or edit the outline.** The run then continues in the background (search → read → write → verify):
+**2. Approve or edit the outline.** The run then continues in the background (search → read → write → verify, with one rewrite round for claims verify rejects):
 
 ```bash
 curl -i -X POST http://127.0.0.1:8000/research/<thread_id>/outline \

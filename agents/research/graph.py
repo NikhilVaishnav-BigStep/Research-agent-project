@@ -1,4 +1,5 @@
-"""Research graph: planner -> [approve_outline] -> search -> reader -> writer -> verify.
+"""Research graph: planner -> [approve_outline] -> search -> reader -> writer -> verify
+-> request_rewrites -> (writer -> verify -> request_rewrites, while rewrites are queued) -> END.
 
     from agents.research.graph import build_research_graph
     from agents.research.state import new_research_state
@@ -13,6 +14,13 @@ and verify (T014). Pass `nodes=` to override any node, e.g. `{"planner":
 stubs.planner, "search": stubs.search, "writer": stubs.writer, "verify":
 stubs.verify}` to run without an LLM or network. Compile the finished state into a
 report with `agents.research.compile.report_markdown(result)` (T011).
+
+Verify loop (T015): after verify, `request_rewrites` (agents/research/rewrite.py)
+sends sections with rejected claims back to the writer, which rewrites only those
+claims; verify checks only the corrected ones. Each section gets at most MAX_REWRITES
+(1) rewrite round; what verify still rejects stays dropped and logged. Normally that is
+one loop pass; a section whose first verify call failed can get its round on a later
+pass (see agents/research/rewrite.py).
 
 With `outline_approval=True` (opt-in; it needs a checkpointer), the run pauses after
 the planner for outline approval (T017, see agents/research/approval.py) and
@@ -34,6 +42,8 @@ from langgraph.types import RetryPolicy
 from agents.research.approval import approve_outline
 from agents.research.planner import PlannerError, planner
 from agents.research.reader import reader
+from agents.research.rewrite import NODE_NAME as REWRITE_GATE
+from agents.research.rewrite import request_rewrites
 from agents.research.search import search
 from agents.research.state import ResearchState, new_research_state
 from agents.research.verify import verify
@@ -109,10 +119,13 @@ def build_research_graph(
         builder.add_node(APPROVAL_NODE, approve_outline)
         path.insert(path.index("planner") + 1, APPROVAL_NODE)
 
+    # The gate after verify routes back to the writer (verify loop) or ends the run.
+    builder.add_node(REWRITE_GATE, request_rewrites, destinations=("writer", END))
+    path.append(REWRITE_GATE)
+
     builder.add_edge(START, path[0])
     for current, nxt in pairwise(path):
         builder.add_edge(current, nxt)
-    builder.add_edge(path[-1], END)
     return builder.compile(checkpointer=checkpointer)
 
 

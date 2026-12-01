@@ -32,7 +32,15 @@ Failures: a malformed LLM answer (including a missing verdict for a cited source
 or a provider error for one section is logged and leaves that section `DRAFTED`,
 so the next run retries it; `compile_report` only shows `VERIFIED` sections, so an
 unchecked section never reaches the report. If every section that needed the LLM
-failed (malformed or provider error), the first error is raised. Programming errors
+failed (malformed or provider error), the first error is raised, but only on a run's
+first verify pass (no verify-loop rewrite yet, T015): after that the report already has
+verified sections, and the rewrite gate restores a rewritten section whose re-check
+failed (agents/research/rewrite.py).
+
+Verify loop (T015): a section rewritten by the writer keeps the claims verify kept
+before (`RewriteRequest.kept`) in front of the corrected ones. Those are not judged
+again; only the corrected claims are, and their verdicts (with `attempt` = the rewrite
+round) are appended to the section's earlier verdicts in `state["verification"]`. Programming errors
 always propagate. `ConfigError` is raised before any call.
 
 Sections are checked in parallel on a `ContextThreadPoolExecutor`, so the LLM calls
@@ -56,6 +64,7 @@ from agents.research.state import (
     ClaimVerification,
     ErrorRecord,
     ResearchState,
+    RewriteRequest,
     SectionVerification,
     VerdictLabel,
 )
@@ -206,10 +215,17 @@ def verify_section(
     topic: str,
     section: Section,
     sources: Mapping[str, Source],
+    *,
+    trusted: int = 0,
+    attempt: int = 0,
 ) -> tuple[Section, SectionVerification, list[ErrorRecord]]:
     """Verify one drafted section: the updated section, its verdicts and log entries.
 
-    `llm` may be None only if no claim cites a checkable source.
+    `llm` may be None only if no claim cites a checkable source. The first `trusted`
+    claims were already verified (a verify-loop rewrite keeps them in front of the
+    corrected ones, T015): they are kept as they are and not judged again, so the
+    returned verdicts cover only the other claims. `attempt` is stored on each verdict
+    (0 = first draft, n = n-th rewrite).
 
     Raises:
         VerifyError: The LLM answer was malformed or missed a verdict.
@@ -220,7 +236,7 @@ def verify_section(
     def log(message: str) -> None:
         errors.append(ErrorRecord(node=NODE_NAME, message=f"[{section.id}] {message}"))
 
-    numbered = list(enumerate(section.claims, start=1))
+    numbered = list(enumerate(section.claims, start=1))[trusted:]
     asked = [
         (n, claim, [sid for sid in claim.source_ids if _checkable(sources.get(sid))])
         for n, claim in numbered
@@ -236,7 +252,7 @@ def verify_section(
         prompt = build_prompt(topic, section, asked, [sources[sid] for sid in cited])
         by_pair, by_claim = _collect(_judge(llm, prompt), asked)
 
-    kept_claims: list[Claim] = []
+    kept_claims: list[Claim] = list(section.claims[:trusted])
     results: list[ClaimVerification] = []
     for n, claim in numbered:
         checks: list[CitationCheck] = []
@@ -254,7 +270,8 @@ def verify_section(
 
         label, reason, parts = _label(checks, by_claim.get(n))
         verdict = ClaimVerification(
-            text=claim.text, label=label, reason=reason, checks=checks, unsupported_parts=parts
+            text=claim.text, label=label, reason=reason, checks=checks, unsupported_parts=parts,
+            attempt=attempt,
         )
         results.append(verdict)
 
@@ -282,9 +299,17 @@ def verify_section(
 # --- node ------------------------------------------------------------------------------
 
 
-def groundedness(verification: Mapping[str, SectionVerification]) -> float | None:
-    """Share of checked claims labelled `supported` (None if nothing was checked)."""
-    claims = [c for v in verification.values() for c in v.claims]
+def groundedness(
+    verification: Mapping[str, SectionVerification], *, attempt: int | None = None
+) -> float | None:
+    """Share of checked claims labelled `supported` (None if nothing was checked).
+
+    Counts every verdict, first drafts and verify-loop rewrites alike (claims rejected
+    in round 0 stay in the history after a rewrite), or only those of `attempt`
+    (0 = first drafts)."""
+    claims = [
+        c for v in verification.values() for c in v.claims if attempt is None or c.attempt == attempt
+    ]
     return sum(c.label == "supported" for c in claims) / len(claims) if claims else None
 
 
@@ -298,12 +323,29 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
 
     def verify(state: ResearchState) -> dict[str, Any]:
         sources = state.get("sources") or {}
+        rewrites = state.get("rewrites") or {}
         jobs = [s for s in state["sections"].values() if s.status == SectionStatus.DRAFTED]
         if not jobs:
             return {}
 
+        def rewritten(section: Section) -> RewriteRequest | None:
+            """The handled rewrite request whose output this drafted section is (T015)."""
+            request = rewrites.get(section.id)
+            if request is None or request.pending:
+                return None
+            kept = request.kept
+            return request if section.claims[: len(kept)] == kept else None
+
+        def trusted(section: Section) -> int:
+            request = rewritten(section)
+            return len(request.kept) if request is not None else 0
+
         def needs_llm(section: Section) -> bool:
-            return any(_checkable(sources.get(sid)) for c in section.claims for sid in c.source_ids)
+            return any(
+                _checkable(sources.get(sid))
+                for c in section.claims[trusted(section):]
+                for sid in c.source_ids
+            )
 
         model = llm
         if model is None and any(needs_llm(s) for s in jobs):
@@ -313,7 +355,15 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
 
         def run(section: Section):
             try:
-                return verify_section(model, state["topic"], section, sources)
+                request = rewritten(section)
+                return verify_section(
+                    model,
+                    state["topic"],
+                    section,
+                    sources,
+                    trusted=trusted(section),
+                    attempt=request.attempt if request is not None else 0,
+                )
             except _BUG_TYPES:
                 raise  # a bug in our code, not a failed LLM call
             except VerifyError as exc:
@@ -327,8 +377,11 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
         with ContextThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
             results = list(pool.map(run, jobs))
 
+        # Fail loudly only on a run's first verify pass: once the verify loop (T015) has
+        # started, the report already has verified sections, and the rewrite gate
+        # restores a rewritten section whose re-check failed.
         failures = [r for r in results if isinstance(r, Exception)]
-        if failures and len(failures) == sum(needs_llm(s) for s in jobs):
+        if not rewrites and failures and len(failures) == sum(needs_llm(s) for s in jobs):
             raise failures[0]  # nothing could be checked: fail loudly
 
         errors: list[ErrorRecord] = []
@@ -350,6 +403,10 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
             updated, verdicts, section_errors = result
             errors.extend(section_errors)
             sections[section.id] = updated
+            previous = (state.get("verification") or {}).get(section.id)
+            if rewritten(section) is not None and previous is not None:
+                # Keep the earlier rounds' verdicts (incl. the rejected claims) for eval.
+                verdicts = SectionVerification(claims=[*previous.claims, *verdicts.claims])
             verification[section.id] = verdicts
             changed = changed or updated.claims != section.claims
 
