@@ -47,6 +47,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from functools import lru_cache
 from typing import Any, Protocol
 
+from langsmith import traceable
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
 from core.config import ConfigError, SearchProviderName, Settings, get_settings
@@ -371,6 +372,7 @@ def is_cacheable(results: Sequence[SearchResult], chain: FallbackSearch, k: int)
     return len(results) >= k and all(r.provider == chain.providers[0].name for r in results)
 
 
+@traceable(run_type="tool", name="search")  # recorded as a tool call in LangSmith (T043 metrics)
 def search(
     query: str,
     k: int = 5,

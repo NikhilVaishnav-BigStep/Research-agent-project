@@ -36,6 +36,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from langsmith import traceable
 
 from core.models import normalize_url
 from tools.cache import PAGE_NAMESPACE, DiskCache, get_cache
@@ -182,6 +183,9 @@ class PageText:
     fetched_at: datetime
 
 
+# Every page read (reader node and `read_page`) goes through here, so it is traced once
+# per page as a "read_page" tool call in LangSmith (T043 system metrics).
+@traceable(run_type="tool", name="read_page")
 def read_page_entry(
     url: str, *, timeout: float = DEFAULT_TIMEOUT, cache: DiskCache | None = USE_SETTINGS
 ) -> PageText:
