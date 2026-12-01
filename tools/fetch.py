@@ -25,6 +25,7 @@ import time
 from urllib.parse import urlsplit
 
 import httpx
+from langsmith import traceable
 
 DEFAULT_TIMEOUT = 10.0  # httpx timeout for each step (connect, each read), not the whole download
 MAX_FETCH_SECONDS = 20.0  # wall-clock limit for one whole download, redirects included
@@ -152,6 +153,7 @@ def extract_text(html: str, url: str | None = None) -> str:
     return (text or "").strip()
 
 
+@traceable(run_type="tool", name="read_page")  # recorded as a tool call in LangSmith (T043 metrics)
 def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
     """Fetch `url` and return its main text.
 

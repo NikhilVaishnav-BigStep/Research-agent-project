@@ -1,29 +1,38 @@
 """System metrics per run, read from LangSmith: latency, tokens, cost, LLM and tool calls (T043).
 
     from agents.research.graph import run_research
-    from eval.system_metrics import thread_metrics
+    from eval.system_metrics import record_thread_metrics
 
     run_research("EVs in India", thread_id="eval-01")
-    for m in thread_metrics("eval-01"):
+    for m in record_thread_metrics("eval-01"):   # also saved to eval/results/system_metrics.csv
         print(m.model_dump())
 
 Runs are found by the `thread_id` metadata that `core.tracing.run_config` adds. One
 thread can hold several top-level runs (e.g. a HITL resume), so a list is returned,
-oldest first.
+oldest first. `thread_metrics` only returns them; `record_thread_metrics` also saves one
+CSV row per run (`save_metrics`), skipping runs already in the file.
+
+Tool calls are every traced tool run: web searches (`tools.search.search`) and page
+reads (`tools.fetch.read_page`); `search_calls` counts the searches alone.
 
 Needs `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` in `.env`. LangSmith ingests
 traces in the background: pending traces are flushed first, but a run can still take
 a few seconds to become queryable, so callers may need to retry on an empty result.
 """
 
+import csv
 import json
 from collections.abc import Iterable
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
 
-from core.config import ConfigError, Settings, get_settings
+from core.config import PROJECT_ROOT, ConfigError, Settings, get_settings
+
+RESULTS_PATH = PROJECT_ROOT / "eval" / "results" / "system_metrics.csv"
+SEARCH_TOOL = "search"  # run name of tools.search.search
 
 
 class RunMetrics(BaseModel):
@@ -40,7 +49,8 @@ class RunMetrics(BaseModel):
     total_tokens: int = 0
     cost_usd: float | None = None  # None when LangSmith has no pricing for the model
     llm_calls: int = 0
-    tool_calls: int = 0  # includes web searches (tools.search.search is traced as a tool)
+    tool_calls: int = 0  # web searches + page reads (both traced as tools)
+    search_calls: int = 0  # web searches only
 
 
 def _latency(start: datetime | None, end: datetime | None) -> float | None:
@@ -54,7 +64,8 @@ def run_metrics(root: Any, runs: Iterable[Any]) -> RunMetrics:
     trace); LLM and tool calls are counted from the trace's runs by `run_type`.
     """
     metadata = (root.extra or {}).get("metadata", {})
-    run_types = [r.run_type for r in runs if r.id != root.id]
+    children = [r for r in runs if r.id != root.id]
+    run_types = [r.run_type for r in children]
     return RunMetrics(
         run_id=str(root.id),
         thread_id=metadata.get("thread_id"),
@@ -68,6 +79,7 @@ def run_metrics(root: Any, runs: Iterable[Any]) -> RunMetrics:
         cost_usd=float(root.total_cost) if root.total_cost is not None else None,
         llm_calls=run_types.count("llm"),
         tool_calls=run_types.count("tool"),
+        search_calls=sum(1 for r in children if r.run_type == "tool" and r.name == SEARCH_TOOL),
     )
 
 
@@ -104,3 +116,45 @@ def thread_metrics(thread_id: str, *, client: Any = None, settings: Settings | N
         run_metrics(root, client.list_runs(project_name=project, trace_id=root.trace_id))
         for root in sorted(roots, key=lambda r: r.start_time)
     ]
+
+
+def save_metrics(metrics: Iterable[RunMetrics], path: Path | str = RESULTS_PATH) -> list[RunMetrics]:
+    """Append one CSV row per run to `path` (created with a header if missing).
+
+    Runs whose `run_id` is already in the file are skipped, so recording the same
+    thread twice does not duplicate rows. Returns the runs actually written.
+    """
+    path = Path(path)
+    fields = list(RunMetrics.model_fields)
+    saved_ids: set[str] = set()
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as f:
+            saved_ids = {row["run_id"] for row in csv.DictReader(f)}
+
+    new = [m for m in metrics if m.run_id not in saved_ids]
+    if not new:
+        return []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not path.exists() or path.stat().st_size == 0
+    with path.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        if write_header:
+            writer.writeheader()
+        writer.writerows(m.model_dump() for m in new)
+    return new
+
+
+def record_thread_metrics(
+    thread_id: str,
+    *,
+    path: Path | str = RESULTS_PATH,
+    client: Any = None,
+    settings: Settings | None = None,
+) -> list[RunMetrics]:
+    """`thread_metrics(thread_id)` and save every run to the results CSV (see `save_metrics`).
+
+    Returns all runs of the thread, including ones that were already saved.
+    """
+    metrics = thread_metrics(thread_id, client=client, settings=settings)
+    save_metrics(metrics, path)
+    return metrics

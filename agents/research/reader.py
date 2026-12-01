@@ -7,7 +7,9 @@ the updated `Source` under the same ID. The text therefore stays attached to its
 source ID from the start, which is what the writer cites.
 
 * Pages are read in parallel (MAX_WORKERS threads); results do not depend on the
-  order they finish in.
+  order they finish in. The threads come from LangChain's `ContextThreadPoolExecutor`,
+  which copies the caller's context into each worker, so page reads stay inside the
+  run's callbacks and LangSmith trace (T043 system metrics count them as tool calls).
 * A page that cannot be read (`FetchError`: HTTP error, timeout, PDF or other
   non-HTML, no readable text, non-public host) is logged to `errors` and keeps
   empty `content`; the writer must not use it for claims. Running the node again
@@ -21,8 +23,11 @@ source ID from the start, which is what the writer cites.
 
 import logging
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+
+# Copies the caller's context into each worker thread, so page reads made there stay in
+# the run's callbacks / LangSmith trace (a plain ThreadPoolExecutor would drop them).
+from langchain_core.runnables.config import ContextThreadPoolExecutor
 
 from agents.research.state import ErrorRecord, ResearchState
 from core.models import Source
@@ -93,8 +98,9 @@ def make_reader_node(
             except FetchError as exc:
                 return exc
 
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(source_ids))) as pool:
-            outcomes = list(pool.map(read, (sources[sid] for sid in source_ids)))
+        with ContextThreadPoolExecutor(max_workers=min(max_workers, len(source_ids))) as pool:
+            # A list, not a generator: ContextThreadPoolExecutor.map needs len().
+            outcomes = list(pool.map(read, [sources[sid] for sid in source_ids]))
 
         updated: dict[str, Source] = {}
         errors: list[ErrorRecord] = []
