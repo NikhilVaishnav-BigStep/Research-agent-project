@@ -6,6 +6,7 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Overwrite
 
+from agents.research import stubs
 from agents.research import reader as reader_module
 from agents.research.graph import DEFAULT_NODES, build_research_graph
 from agents.research.reader import MAX_CONTENT_CHARS, make_reader_node, sources_to_read, trim
@@ -212,6 +213,7 @@ def test_graph_search_then_read_attaches_text_to_source_ids():
             "planner": planner_for(OutlineSection(title="Market", subtopics=["sales"])),
             "search": make_search_node(fake_search),
             "reader": make_reader_node(FakeReader()),
+            "writer": stubs.writer,  # the real writer needs an LLM
         },
         checkpointer=InMemorySaver(serde=checkpoint_serde()),
     )

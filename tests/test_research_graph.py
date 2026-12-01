@@ -20,7 +20,8 @@ from agents.research.state import (
 from core.models import Claim, Section, SectionStatus, Source
 
 
-NO_LLM = {"planner": stubs.planner, "search": stubs.search}  # the defaults call an LLM / the web
+# The real planner and writer call an LLM, and search the web.
+NO_LLM = {"planner": stubs.planner, "search": stubs.search, "writer": stubs.writer}
 
 
 def two_section_planner(state):

@@ -396,7 +396,13 @@ def planner_with(out: Outline):
 
 def test_graph_run_collects_sources_per_section():
     fake = FakeSearch({"EVs in India Market": hits("a", "b", "c"), "EVs in India Policy": hits("d", "e", "f")})
-    graph = build_research_graph({"planner": planner_with(outline(MARKET, POLICY)), "search": make_search_node(fake)})
+    graph = build_research_graph(
+        {
+            "planner": planner_with(outline(MARKET, POLICY)),
+            "search": make_search_node(fake),
+            "writer": stubs.writer,
+        }
+    )
     result = graph.invoke(new_research_state(TOPIC))
 
     assert list(result["sources"]) == ["S1", "S2", "S3", "S4", "S5", "S6"]
