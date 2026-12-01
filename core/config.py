@@ -64,6 +64,11 @@ class Settings(BaseSettings):
     hf_embeddings_model: str = Field(default="BAAI/bge-small-en-v1.5", min_length=1)
     gemini_embeddings_model: str = Field(default="gemini-embedding-001", min_length=1)
 
+    # --- Per-source sentiment (T028) ---
+    # A local Hugging Face text-classification model (no key, downloaded once on first use)
+    # with negative/neutral/positive labels.
+    hf_sentiment_model: str = Field(default="cardiffnlp/twitter-roberta-base-sentiment-latest", min_length=1)
+
     # --- Web search ---
     # Providers tried in order; the next one is used when one fails or returns nothing.
     # In .env: comma-separated, e.g. SEARCH_PROVIDERS=tavily,ddgs

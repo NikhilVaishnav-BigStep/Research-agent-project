@@ -1,10 +1,11 @@
-"""Analysis graph (Module 2): finished report -> sentiment -> recommendations.
+"""Analysis graph (Module 2): finished report -> sentiment -> source sentiment -> recommendations.
 
     from agents.research.compile import compile_report
     from agents.analysis.graph import run_analysis
 
     result = run_analysis(compile_report(research_state))   # traced as module "analysis"
-    result["section_sentiments"], result["overall_sentiment"], result["recommendations"]
+    result["section_sentiments"], result["overall_sentiment"], result["source_sentiments"]
+    result["recommendations"]
 
 Why a separate graph (the brief asks to justify this):
 
@@ -25,10 +26,11 @@ Each `run_analysis` / `new_analysis_state` input resets the previous results on 
 thread. The recommendations node's output is checked against the report
 (`Recommendations.check_sections`): an item citing an unknown section fails the run.
 
-Nodes run in NODE_ORDER. Sentiment is real (T027, agents/analysis/sentiment.py);
-recommendations (T028) is a stub from agents/analysis/stubs.py until its ticket lands.
-Pass `nodes=` to override any node, e.g. `{"sentiment": stubs.sentiment}` to run
-without an LLM.
+Nodes run in NODE_ORDER. Sentiment (T027, agents/analysis/sentiment.py, LLM) and source
+sentiment (T028, agents/analysis/source_sentiment.py, local Hugging Face model) are
+real; recommendations (T029) is a stub from agents/analysis/stubs.py until its ticket
+lands. Pass `nodes=` to override any node, e.g. `{"sentiment": stubs.sentiment,
+"source_sentiment": stubs.source_sentiment}` to run without an LLM or model.
 """
 
 import inspect
@@ -42,6 +44,7 @@ from langgraph.graph import END, START, StateGraph
 
 from agents.analysis import stubs
 from agents.analysis.sentiment import sentiment
+from agents.analysis.source_sentiment import source_sentiment
 from agents.analysis.state import AnalysisState, Recommendations, new_analysis_state
 from core.models import Report
 from core.tracing import run_config
@@ -49,10 +52,11 @@ from core.tracing import run_config
 # Nodes take the state and may also take LangGraph's RunnableConfig.
 NodeFn = Callable[..., dict[str, Any]]
 
-NODE_ORDER: tuple[str, ...] = ("sentiment", "recommendations")
+NODE_ORDER: tuple[str, ...] = ("sentiment", "source_sentiment", "recommendations")
 
 DEFAULT_NODES: dict[str, NodeFn] = {
     "sentiment": sentiment,
+    "source_sentiment": source_sentiment,
     "recommendations": stubs.recommendations,
 }
 

@@ -12,6 +12,7 @@ from agents.analysis import graph as graph_module
 from agents.analysis import stubs
 from agents.analysis.graph import DEFAULT_NODES, NODE_ORDER, build_analysis_graph, run_analysis
 from agents.analysis.sentiment import sentiment as real_sentiment
+from agents.analysis.source_sentiment import source_sentiment as real_source_sentiment
 from agents.analysis.state import (
     OverallSentiment,
     RecommendationItem,
@@ -53,11 +54,14 @@ def make_report() -> Report:
 def test_new_analysis_state_sets_every_field():
     report = make_report()
     state = new_analysis_state(report)
-    assert set(state) == {"report", "section_sentiments", "overall_sentiment", "recommendations", "errors"}
+    assert set(state) == {
+        "report", "section_sentiments", "overall_sentiment", "source_sentiments", "recommendations", "errors"
+    }
     assert state["report"] is report
     assert state["overall_sentiment"] is None and state["recommendations"] is None
     # Reduced fields are reset, not merged into an earlier run's values.
     assert isinstance(state["section_sentiments"], Overwrite) and state["section_sentiments"].value == {}
+    assert isinstance(state["source_sentiments"], Overwrite) and state["source_sentiments"].value == {}
     assert isinstance(state["errors"], Overwrite) and state["errors"].value == []
 
 
@@ -133,7 +137,7 @@ def test_nodes_run_in_order_and_can_be_overridden():
         return node
 
     build_analysis_graph({name: tracker(name) for name in NODE_ORDER}).invoke(new_analysis_state(make_report()))
-    assert order == list(NODE_ORDER) == ["sentiment", "recommendations"]
+    assert order == list(NODE_ORDER) == ["sentiment", "source_sentiment", "recommendations"]
 
 
 def test_unknown_node_name_is_rejected():
@@ -155,7 +159,11 @@ def test_section_sentiments_merge_by_id():
 
 
 def test_default_nodes():
-    assert DEFAULT_NODES == {"sentiment": real_sentiment, "recommendations": stubs.recommendations}
+    assert DEFAULT_NODES == {
+        "sentiment": real_sentiment,
+        "source_sentiment": real_source_sentiment,
+        "recommendations": stubs.recommendations,
+    }
 
 
 # ----------------------------------------------------------------- tracing & checkpoint

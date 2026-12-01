@@ -21,7 +21,11 @@ Fields:
   longer in the report. A new invocation starts from `new_analysis_state`, which
   resets it (see there).
 * `overall_sentiment`: the overall label and justification (T027), or None.
-* `recommendations`: takeaways, opportunities, risks and next steps (T028), or None.
+* `source_sentiments`: per-source sentiment (T028), keyed by `Source.id` for the
+  sources the report cites, merged by ID like `section_sentiments`. Each entry keeps
+  `text_hash` (`source_hash()` of the page text it was computed from), so a re-run
+  redoes only new or changed sources and drops sources the report no longer cites.
+* `recommendations`: takeaways, opportunities, risks and next steps (T029), or None.
   Every item names the report sections it rests on; `Recommendations.check_sections`
   rejects IDs that are not written sections of the report, and the graph runs it on
   whatever the recommendations node returns.
@@ -42,7 +46,7 @@ from typing_extensions import TypedDict
 
 from agents.research.state import ErrorRecord, append_items, merge_by_id
 from core.citations import strip_citations
-from core.models import Report, Section
+from core.models import Report, Section, Source
 
 SentimentLabel = Literal["positive", "neutral", "negative"]
 
@@ -83,6 +87,44 @@ class OverallSentiment(_Model):
     justification: str = Field(min_length=1)
 
 
+class SentimentScores(_Model):
+    """Probability of each label (a passage's, or the mean over a source's passages)."""
+
+    negative: float = Field(ge=0, le=1)
+    neutral: float = Field(ge=0, le=1)
+    positive: float = Field(ge=0, le=1)
+
+    def label(self) -> SentimentLabel:
+        """The most likely label (ties go to neutral, then negative)."""
+        order: tuple[SentimentLabel, ...] = ("neutral", "negative", "positive")
+        return max(order, key=lambda name: getattr(self, name))
+
+
+class SourceSentiment(_Model):
+    """Sentiment of one cited source's text (T028), from a local classifier model.
+
+    The source's page text is split into passages; each passage is classified, and the
+    source's `scores` are the mean over its passages, `label` their most likely label.
+    """
+
+    source_id: str = Field(min_length=1)
+    label: SentimentLabel
+    scores: SentimentScores
+    passages: int = Field(ge=1, description="Number of passages classified.")
+    passage_labels: dict[SentimentLabel, int] = Field(
+        default_factory=dict, description="How many passages got each label."
+    )
+    text_hash: str = Field(
+        default="",
+        description="source_hash() of the classified text; empty = unknown, so it is re-analysed.",
+    )
+
+
+def source_hash(source: Source) -> str:
+    """sha256 hex of the source text the classifier reads; differs when the page text changed."""
+    return hashlib.sha256(source.content.encode()).hexdigest()
+
+
 class RecommendationItem(_Model):
     """One recommendation, traceable to the report sections it rests on."""
 
@@ -91,7 +133,7 @@ class RecommendationItem(_Model):
 
 
 class Recommendations(_Model):
-    """Key takeaways, opportunities, risks and suggested next steps (filled by T028)."""
+    """Key takeaways, opportunities, risks and suggested next steps (filled by T029)."""
 
     takeaways: list[RecommendationItem] = Field(default_factory=list)
     opportunities: list[RecommendationItem] = Field(default_factory=list)
@@ -120,6 +162,7 @@ class AnalysisState(TypedDict):
     report: Report
     section_sentiments: Annotated[dict[str, SectionSentiment], merge_by_id]
     overall_sentiment: OverallSentiment | None
+    source_sentiments: Annotated[dict[str, SourceSentiment], merge_by_id]
     recommendations: Recommendations | None
     errors: Annotated[list[ErrorRecord], append_items]
 
@@ -136,6 +179,8 @@ CHECKPOINT_TYPES: tuple[tuple[str, str], ...] = (
     (__name__, "RecommendationItem"),
     (__name__, "Recommendations"),
     (__name__, "SectionSentiment"),
+    (__name__, "SentimentScores"),
+    (__name__, "SourceSentiment"),
 )
 
 
@@ -163,6 +208,7 @@ def new_analysis_state(report: Report) -> AnalysisState:
         report=report,
         section_sentiments=Overwrite({}),
         overall_sentiment=None,
+        source_sentiments=Overwrite({}),
         recommendations=None,
         errors=Overwrite([]),
     )

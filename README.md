@@ -43,6 +43,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `EMBEDDINGS_PROVIDER` | `huggingface`           | Knowledge-base embeddings: `huggingface` (local sentence-transformers) or `gemini` |
 | `HF_EMBEDDINGS_MODEL` | `BAAI/bge-small-en-v1.5` | Local embeddings model (downloaded on first use) |
 | `GEMINI_EMBEDDINGS_MODEL` | `gemini-embedding-001` | Gemini embeddings model (needs `GOOGLE_API_KEY`) |
+| `HF_SENTIMENT_MODEL` | `cardiffnlp/twitter-roberta-base-sentiment-latest` | Local per-source sentiment model (downloaded on first use; negative/neutral/positive labels) |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
