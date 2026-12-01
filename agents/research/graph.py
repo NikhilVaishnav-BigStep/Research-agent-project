@@ -57,7 +57,8 @@ DEFAULT_NODES: dict[str, NodeFn] = {
 }
 
 # The planner retries only on PlannerError (unusable LLM output). Provider errors
-# (rate limits, 5xx) are already retried by the provider SDK, and auth/bad-request
+# (rate limits, 5xx) are already retried with backoff by the provider SDK
+# (`LLM_MAX_RETRIES`, see core/llm.py), and auth/bad-request
 # errors (401/400/404) must fail fast, so the graph does not retry them again.
 DEFAULT_RETRY_POLICIES: dict[str, RetryPolicy] = {
     "planner": RetryPolicy(max_attempts=3, retry_on=PlannerError),

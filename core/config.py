@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     # --- LLM selection ---
     llm_provider: LLMProvider = "groq"
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    llm_max_retries: int = Field(
+        default=5,
+        ge=0,
+        le=10,
+        description="Retries per LLM call on 429/5xx/timeouts; the provider SDK backs off exponentially.",
+    )
 
     # --- Groq ---
     groq_api_key: SecretStr | None = None
@@ -58,6 +64,12 @@ class Settings(BaseSettings):
     )
     search_timeout: float = Field(
         default=10.0, gt=0, description="Max seconds each search provider gets before the next one is tried."
+    )
+    search_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=10,
+        description="Retries (exponential backoff) when a search provider answers 429, before the next one is tried.",
     )
     tavily_api_key: SecretStr | None = None
 

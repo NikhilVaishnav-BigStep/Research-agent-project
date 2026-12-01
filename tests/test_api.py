@@ -15,6 +15,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.exceptions import ModelAPIError, ModelRateLimitError
+from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 from langgraph.types import Overwrite
 
 from agents.research import stubs
@@ -22,7 +24,17 @@ from agents.research.checkpoint import get_checkpointer
 from agents.research.graph import DEFAULT_RETRY_POLICIES, build_research_graph
 from agents.research.planner import PlannerError
 from agents.research.state import Outline, OutlineSection
-from api.main import NOT_FOUND, PLANNER_ERROR, PROVIDER_ERROR, TOO_MANY_RUNS, create_app
+from api.errors import (
+    INTERNAL_ERROR,
+    NOT_FOUND,
+    PLANNER_ERROR,
+    PROVIDER_AUTH,
+    PROVIDER_ERROR,
+    PROVIDER_RATE_LIMITED,
+    TOO_MANY_RUNS,
+    VALIDATION_ERROR,
+)
+from api.main import create_app
 from api.runs import INTEGRITY_ERROR, RUN_FAILED, RUN_STOPPED, ResearchRuns
 from core.models import Claim, SectionStatus, Source
 
@@ -61,6 +73,15 @@ def runs_for(nodes=None, runs_cls=ResearchRuns, retry_policies=None):
 
 def client_for(nodes=None, runs_cls=ResearchRuns, **kwargs) -> TestClient:
     return TestClient(create_app(runs_for(nodes, runs_cls)), **kwargs)
+
+
+def error_of(response, status_code: int, code: str) -> dict:
+    """Assert the common error body (api/errors.py) and return its `error` object."""
+    assert response.status_code == status_code
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"]["code"] == code
+    return body["error"]
 
 
 def start(client: TestClient, topic: str = "EVs in India") -> str:
@@ -216,8 +237,7 @@ def test_invalid_decision_is_422_and_run_stays_paused(body):
 
 def test_decision_for_unknown_run_is_404():
     response = approve(client_for(), str(uuid.uuid4()))
-    assert response.status_code == 404
-    assert response.json()["detail"] == NOT_FOUND
+    assert error_of(response, 404, "NOT_FOUND")["message"] == NOT_FOUND
 
 
 def test_second_decision_after_completion_is_409():
@@ -227,8 +247,7 @@ def test_second_decision_after_completion_is_409():
 
     response = approve(client, thread_id)
 
-    assert response.status_code == 409
-    assert "not waiting for an outline decision" in response.json()["detail"]
+    assert "not waiting for an outline decision" in error_of(response, 409, "RUN_CONFLICT")["message"]
 
 
 def test_decision_while_running_is_409():
@@ -239,8 +258,7 @@ def test_decision_while_running_is_409():
 
     response = approve(client, thread_id)
 
-    assert response.status_code == 409
-    assert response.json()["detail"] == "the run is already running"
+    assert error_of(response, 409, "RUN_CONFLICT")["message"] == "the run is already running"
 
 
 # ---------------------------------------------------------------- limits and errors
@@ -260,8 +278,7 @@ def test_executing_runs_are_capped_with_429(monkeypatch):
     assert approve(client, first).status_code == 202  # holds the only slot
 
     for response in (approve(client, second), client.post("/research", json={"topic": "x"})):
-        assert response.status_code == 429
-        assert response.json()["detail"] == TOO_MANY_RUNS
+        assert error_of(response, 429, "TOO_MANY_RUNS")["message"] == TOO_MANY_RUNS
     assert client.get(f"/research/{second}").json()["status"] == "awaiting_approval"
 
 
@@ -284,8 +301,8 @@ def test_planner_error_is_502_and_frees_its_slot(monkeypatch):
 
     for _ in range(2):  # the second is not a 429
         response = client.post("/research", json={"topic": "EVs"})
-        assert response.status_code == 502
-        assert response.json()["detail"] == PLANNER_ERROR  # fixed text, not the exception's
+        # Fixed text, not the exception's.
+        assert error_of(response, 502, "PLANNER_ERROR")["message"] == PLANNER_ERROR
     assert len(calls) == 6  # three attempts per run (graph retry policy)
 
 
@@ -295,8 +312,125 @@ def test_provider_error_is_502():
 
     response = client_for({"planner": offline_planner}).post("/research", json={"topic": "EVs"})
 
-    assert response.status_code == 502
-    assert response.json()["detail"] == PROVIDER_ERROR
+    assert error_of(response, 502, "PROVIDER_ERROR")["message"] == PROVIDER_ERROR
+
+
+def _groq_429(headers=None):
+    from groq import RateLimitError
+
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    return RateLimitError("rate limited", response=httpx.Response(429, headers=headers or {}, request=request), body=None)
+
+
+@pytest.mark.parametrize(
+    "error, retry_after",
+    [
+        (_groq_429({"retry-after": "7"}), "7"),  # the provider's own Retry-After
+        (_groq_429({"retry-after": "0.4"}), "1"),  # rounded up, at least 1s
+        (_groq_429(), "60"),  # none given: free-tier limits are per minute
+        (ModelRateLimitError("Gemini 429"), "60"),  # LangChain's provider-neutral type
+    ],
+    ids=["groq-retry-after", "sub-second", "groq-no-header", "langchain"],
+)
+def test_provider_rate_limit_is_503_with_retry_after(error, retry_after, caplog):
+    def limited_planner(state):
+        raise error  # what get_llm() raises once the SDK's own backoff is used up
+
+    with caplog.at_level(logging.ERROR, logger="api.runs"):
+        response = client_for({"planner": limited_planner}).post("/research", json={"topic": "EVs"})
+
+    assert error_of(response, 503, "PROVIDER_RATE_LIMITED")["message"] == PROVIDER_RATE_LIMITED
+    assert response.headers["retry-after"] == retry_after
+    assert f"error_type={type(error).__name__}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ChatGoogleGenerativeAIError("Error calling model (500)"), ModelAPIError("server error")],
+    ids=["gemini-wrapped", "langchain-model-error"],
+)
+def test_gemini_and_langchain_model_errors_are_502(error):
+    # langchain_google_genai wraps Gemini's errors in its own classes (not `google.*`).
+    def planner(state):
+        raise error
+
+    response = client_for({"planner": planner}).post("/research", json={"topic": "EVs"})
+
+    assert error_of(response, 502, "PROVIDER_ERROR")["message"] == PROVIDER_ERROR
+
+
+def _groq_error(cls, status):
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    return cls("Invalid API Key", response=httpx.Response(status, request=request), body=None)
+
+
+def _auth_errors():
+    from groq import AuthenticationError, PermissionDeniedError
+    from langchain_google_genai.chat_models import GoogleAuthenticationError
+
+    return [
+        _groq_error(AuthenticationError, 401),
+        _groq_error(PermissionDeniedError, 403),
+        GoogleAuthenticationError("API key not valid"),
+    ]
+
+
+@pytest.mark.parametrize("error", _auth_errors(), ids=["groq-401", "groq-403", "gemini-401"])
+def test_rejected_api_key_is_its_own_error_not_retry_later(error):
+    # A bad key is not fixed by retrying, so it is not PROVIDER_ERROR ("try again later").
+    def planner(state):
+        raise error
+
+    response = client_for({"planner": planner}).post("/research", json={"topic": "EVs"})
+
+    assert error_of(response, 503, "PROVIDER_AUTH_FAILED")["message"] == PROVIDER_AUTH
+    assert "retry-after" not in response.headers
+    assert "Invalid API Key" not in response.text and "not valid" not in response.text
+
+
+def test_validation_error_lists_fields_without_echoing_input():
+    response = client_for().post("/research", json={"topic": "x" * 501, "extra": "secret-ish"})
+
+    error = error_of(response, 422, "VALIDATION_ERROR")
+    assert error["message"] == VALIDATION_ERROR
+    assert {tuple(f["loc"]) for f in error["fields"]} == {("body", "topic"), ("body", "extra")}
+    assert all(set(f) == {"loc", "message"} for f in error["fields"])
+    assert "secret-ish" not in response.text and "x" * 501 not in response.text
+
+
+def test_invalid_outline_decision_says_why():
+    client = client_for()
+    thread_id = start(client)
+
+    error = error_of(approve(client, thread_id, {"decision": "edit"}), 422, "VALIDATION_ERROR")
+
+    assert "an edited outline needs at least one section" in error["fields"][0]["message"]
+
+
+def test_unknown_route_and_wrong_method_use_the_common_format():
+    client = client_for()
+
+    error_of(client.get("/nope"), 404, "NOT_FOUND")
+    response = client.delete("/research")
+    error_of(response, 405, "METHOD_NOT_ALLOWED")
+    assert response.headers["allow"] == "POST"
+
+
+def test_openapi_documents_each_routes_own_errors():
+    spec = client_for().get("/openapi.json").json()
+
+    expected = {
+        ("/research", "post"): {"202", "422", "429", "500", "502", "503"},
+        ("/research/{thread_id}/outline", "post"): {"202", "404", "409", "422", "429", "500"},
+        ("/research/{thread_id}", "get"): {"200", "404", "422", "500"},
+    }
+    for (path, method), statuses in expected.items():
+        responses = spec["paths"][path][method]["responses"]
+        assert set(responses) == statuses, (path, method)
+        for status in statuses - {"200", "202"}:
+            schema = responses[status]["content"]["application/json"]["schema"]
+            assert schema == {"$ref": "#/components/schemas/ErrorResponse"}
+    assert "HTTPValidationError" not in spec["components"]["schemas"]
 
 
 def test_bug_in_a_node_is_still_a_500():
@@ -305,7 +439,10 @@ def test_bug_in_a_node_is_still_a_500():
 
     client = client_for({"planner": buggy_planner}, raise_server_exceptions=False)
 
-    assert client.post("/research", json={"topic": "EVs"}).status_code == 500
+    response = client.post("/research", json={"topic": "EVs"})
+
+    assert error_of(response, 500, "INTERNAL_ERROR")["message"] == INTERNAL_ERROR
+    assert "oops" not in response.text
 
 
 def test_missing_api_key_is_503():
@@ -315,8 +452,7 @@ def test_missing_api_key_is_503():
 
     response = client.post("/research", json={"topic": "EVs"})
 
-    assert response.status_code == 503
-    assert "GROQ_API_KEY" in response.json()["detail"]
+    assert "GROQ_API_KEY" in error_of(response, 503, "CONFIG_ERROR")["message"]
 
 
 # ---------------------------------------------------------------- GET /research/{id}
@@ -328,8 +464,7 @@ def test_get_unknown_id_is_404():
 
     response = client.get(f"/research/{uuid.uuid4()}")
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == NOT_FOUND
+    assert error_of(response, 404, "NOT_FOUND")["message"] == NOT_FOUND
 
 
 def test_background_failure_is_reported_and_outline_kept():
@@ -340,7 +475,8 @@ def test_background_failure_is_reported_and_outline_kept():
     body = client.get(f"/research/{thread_id}").json()
 
     assert body["status"] == "failed"
-    assert body["error"] == RUN_FAILED  # exception text stays in the server log
+    assert body["error"] == RUN_FAILED.model_dump()  # exception text stays in the server log
+    assert body["error"] == {"code": "RUN_FAILED", "message": RUN_FAILED.message}
     assert body["outline"]["topic"] == "EVs in India"
 
 
@@ -357,7 +493,7 @@ def test_run_stopped_mid_way_is_reported_as_failed(monkeypatch):
     body = client.get(f"/research/{thread_id}").json()
 
     assert body["status"] == "failed"
-    assert body["error"] == RUN_STOPPED
+    assert body["error"]["code"] == "RUN_STOPPED"
 
 
 def test_report_failing_citation_integrity_is_200_with_null_report():
@@ -370,7 +506,8 @@ def test_report_failing_citation_integrity_is_200_with_null_report():
     assert response.status_code == 200
     body = response.json()
     assert body["report"] is None
-    assert body["error"] == INTEGRITY_ERROR  # validation details stay in the server log
+    # Validation details stay in the server log.
+    assert body["error"] == {"code": "INTEGRITY_FAILED", "message": INTEGRITY_ERROR.message}
     assert body["status"] == "completed"
     assert body["outline"]["topic"] == "EVs in India"
 
