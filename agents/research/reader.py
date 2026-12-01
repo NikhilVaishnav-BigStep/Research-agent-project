@@ -19,6 +19,9 @@ source ID from the start, which is what the writer cites.
   (non-empty = read), never by `errors`.
 * Sources not listed under any section are ignored, and sources that already
   have content are never fetched again.
+* `Source.retrieved_at` is set to when the page text was downloaded. With the disk
+  cache (T016) that can be days before this run, and the reference list must show it.
+  A `read_fn` returning a plain `str` leaves `retrieved_at` unchanged.
 """
 
 import logging
@@ -32,7 +35,7 @@ from langchain_core.runnables.config import ContextThreadPoolExecutor
 from agents.research.state import ErrorRecord, ResearchState
 from core.models import Source
 from tools import fetch as fetch_tool
-from tools.fetch import FetchError
+from tools.fetch import FetchError, PageText
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +43,8 @@ NODE_NAME = "reader"
 MAX_CONTENT_CHARS = 6000  # per source; keeps a section's sources within an LLM prompt
 MAX_WORKERS = 8
 
-ReadFn = Callable[[str], str]
+# Returns the page text, or a PageText to also record when it was downloaded.
+ReadFn = Callable[[str], "str | PageText"]
 
 
 def trim(text: str, limit: int = MAX_CONTENT_CHARS) -> str:
@@ -57,9 +61,10 @@ def trim(text: str, limit: int = MAX_CONTENT_CHARS) -> str:
     return cut
 
 
-def _read_page(url: str) -> str:
-    """Default reader: fetch + extract. Looked up at call time so tests can replace it."""
-    return fetch_tool.read_page(url)
+def _read_page(url: str) -> PageText:
+    """Default reader: fetch + extract (or the disk cache), with the download time.
+    Looked up at call time so tests can replace it."""
+    return fetch_tool.read_page_entry(url)
 
 
 def sources_to_read(state: ResearchState) -> list[str]:
@@ -92,7 +97,7 @@ def make_reader_node(
         sources = state["sources"]
         run = read_fn or _read_page
 
-        def read(source: Source) -> str | FetchError:
+        def read(source: Source) -> str | PageText | FetchError:
             try:
                 return run(str(source.url))
             except FetchError as exc:
@@ -105,13 +110,18 @@ def make_reader_node(
         updated: dict[str, Source] = {}
         errors: list[ErrorRecord] = []
         for source_id, outcome in zip(source_ids, outcomes):
-            text = "" if isinstance(outcome, FetchError) else trim(outcome, max_chars)
+            fetched_at = outcome.fetched_at if isinstance(outcome, PageText) else None
+            raw = outcome.text if isinstance(outcome, PageText) else outcome
+            text = "" if isinstance(outcome, FetchError) else trim(raw, max_chars)
             if not text:
                 reason = outcome if isinstance(outcome, FetchError) else "no readable text on the page"
                 logger.info("Could not read %s (%s): %s", source_id, sources[source_id].url, reason)
                 errors.append(ErrorRecord(node=NODE_NAME, message=f"[{source_id}] {reason}"))
                 continue
-            updated[source_id] = sources[source_id].model_copy(update={"content": text})
+            changes: dict[str, Any] = {"content": text}
+            if fetched_at is not None:
+                changes["retrieved_at"] = fetched_at
+            updated[source_id] = sources[source_id].model_copy(update=changes)
 
         update: dict[str, Any] = {}
         if updated:

@@ -94,6 +94,7 @@ def approve_outline(state: ResearchState) -> dict[str, Any]:
         "outline": edited,
         "sections": Overwrite(edited.to_sections()),
         "section_sources": Overwrite({}),
+        "verification": Overwrite({}),
     }
 
 

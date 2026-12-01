@@ -13,7 +13,8 @@ oldest first. `thread_metrics` only returns them; `record_thread_metrics` also s
 CSV row per run (`save_metrics`), skipping runs already in the file.
 
 Tool calls are every traced tool run: web searches (`tools.search.search`) and page
-reads (`tools.fetch.read_page`); `search_calls` counts the searches alone.
+reads (`tools.fetch.read_page_entry`, traced as "read_page"; cache hits included);
+`search_calls` counts the searches alone.
 
 Needs `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` in `.env`. LangSmith ingests
 traces in the background: pending traces are flushed first, but a run can still take

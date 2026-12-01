@@ -10,6 +10,14 @@ comments). `read_page` does both and raises `FetchError` when the page cannot be
 fetched or has no readable text. Every failure the caller should treat as "this
 source is unreadable" is a `FetchError`; anything else is a bug and propagates.
 
+Caching (T016): `read_page` stores the extracted text in the disk cache
+(`tools.cache`) under the normalized URL, so a page read again within
+`CACHE_TTL_HOURS` is not downloaded again. Only readable pages are cached; a
+`FetchError` is never cached, so unreadable pages are retried. A cache hit skips the
+network entirely (and so the public-host check, which already passed when the page
+was first fetched). `read_page_entry` also returns when the text was downloaded (the
+cache entry's time on a hit), so `Source.retrieved_at` shows the real retrieval date.
+
 Safety: URLs come from web search results, so they are untrusted. Only http(s)
 URLs whose host resolves to public IP addresses are fetched, and every redirect
 hop is checked again, so a result cannot make the agent read localhost or a
@@ -22,10 +30,16 @@ import ipaddress
 import re
 import socket
 import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 from langsmith import traceable
+
+from core.models import normalize_url
+from tools.cache import PAGE_NAMESPACE, DiskCache, get_cache
 
 DEFAULT_TIMEOUT = 10.0  # httpx timeout for each step (connect, each read), not the whole download
 MAX_FETCH_SECONDS = 20.0  # wall-clock limit for one whole download, redirects included
@@ -153,17 +167,69 @@ def extract_text(html: str, url: str | None = None) -> str:
     return (text or "").strip()
 
 
-@traceable(run_type="tool", name="read_page")  # recorded as a tool call in LangSmith (T043 metrics)
-def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
-    """Fetch `url` and return its main text.
+# Default for `cache=`: use the cache configured by the settings.
+USE_SETTINGS: Any = object()
+
+
+@dataclass(frozen=True)
+class PageText:
+    """A page's main text and when it was actually downloaded (UTC).
+
+    On a cache hit `fetched_at` is when the cached copy was downloaded, not now, so a
+    reference list can show the real retrieval date.
+    """
+
+    text: str
+    fetched_at: datetime
+
+
+# Every page read (reader node and `read_page`) goes through here, so it is traced once
+# per page as a "read_page" tool call in LangSmith (T043 system metrics).
+@traceable(run_type="tool", name="read_page")
+def read_page_entry(
+    url: str, *, timeout: float = DEFAULT_TIMEOUT, cache: DiskCache | None = USE_SETTINGS
+) -> PageText:
+    """Fetch `url` (or take it from the disk cache) and return its text with its download time.
+
+    Args:
+        cache: Disk cache to use; by default the configured one (None if disabled).
+            Pass None to bypass it.
 
     Raises:
         FetchError: The page could not be fetched or has no readable text.
     """
+    if cache is USE_SETTINGS:
+        cache = get_cache()
+    key = normalize_url(url)
+    if cache is not None:
+        entry = cache.get_entry(PAGE_NAMESPACE, key)
+        # A blank or non-string value (corrupt or foreign entry) is ignored: fetch again.
+        if entry is not None and isinstance(entry[0], str) and entry[0].strip():
+            return PageText(text=entry[0], fetched_at=entry[1])
     text = extract_text(fetch_html(url, timeout=timeout), url)
     if not text:
         raise FetchError("no readable text on the page")
-    return text
+    if cache is not None:
+        cache.set(PAGE_NAMESPACE, key, text)
+    return PageText(text=text, fetched_at=datetime.now(timezone.utc))
 
 
-__all__ = ["FetchError", "check_public_url", "decode_html", "extract_text", "fetch_html", "read_page"]
+def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT, cache: DiskCache | None = USE_SETTINGS) -> str:
+    """Fetch `url` and return its main text (from the disk cache when it holds the page).
+
+    Raises:
+        FetchError: The page could not be fetched or has no readable text.
+    """
+    return read_page_entry(url, timeout=timeout, cache=cache).text
+
+
+__all__ = [
+    "FetchError",
+    "PageText",
+    "check_public_url",
+    "decode_html",
+    "extract_text",
+    "fetch_html",
+    "read_page",
+    "read_page_entry",
+]

@@ -6,7 +6,7 @@ A multi-agent research and insights platform: give it a topic and it plans, sear
 
 | Folder    | Purpose                                                               |
 |-----------|-----------------------------------------------------------------------|
-| `core/`   | Shared building blocks: config loader, data models, LLM factory, LangSmith run tagging |
+| `core/`   | Shared building blocks: config loader, data models, LLM factory, rate-limit backoff, LangSmith run tagging |
 | `agents/` | LangGraph agents (research/report agent, analysis agent)              |
 | `tools/`  | Agent tools: web search, page fetching, content extraction            |
 | `kb/`     | Knowledge base: chunking, embeddings, vector store, RAG chatbot       |
@@ -35,14 +35,22 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 |---------------------|---------------------------|----------------------------------------------|
 | `LLM_PROVIDER`      | `groq`                    | Default chat model provider: `groq` or `gemini` |
 | `LLM_TEMPERATURE`   | `0`                       | Sampling temperature (0–2)                   |
+| `LLM_MAX_RETRIES`   | `5`                       | Retries per LLM call on 429/5xx/timeouts, with exponential backoff (0–10) |
 | `GROQ_API_KEY`      | –                         | Required when using Groq                     |
 | `GROQ_MODEL`        | `llama-3.3-70b-versatile` | Groq model name                              |
 | `GOOGLE_API_KEY`    | –                         | Required when using Gemini                   |
 | `GEMINI_MODEL`      | `gemini-2.5-flash`        | Gemini model name                            |
+| `EMBEDDINGS_PROVIDER` | `huggingface`           | Knowledge-base embeddings: `huggingface` (local sentence-transformers) or `gemini` |
+| `HF_EMBEDDINGS_MODEL` | `BAAI/bge-small-en-v1.5` | Local embeddings model (downloaded on first use) |
+| `GEMINI_EMBEDDINGS_MODEL` | `gemini-embedding-001` | Gemini embeddings model (needs `GOOGLE_API_KEY`) |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
+| `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
 | `TAVILY_API_KEY`    | –                         | Tavily key; Tavily is skipped when empty     |
 | `CHECKPOINT_DB`     | `data/checkpoints.sqlite` | SQLite file for paused/resumable runs (relative to project root) |
+| `CACHE_ENABLED`     | `true`                    | Cache search results and fetched pages on disk |
+| `CACHE_DB`          | `data/cache.sqlite`       | SQLite file for the cache (relative to project root) |
+| `CACHE_TTL_HOURS`   | `168`                     | Cached entries older than this are fetched again |
 | `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
@@ -59,6 +67,8 @@ llm = get_llm()                      # provider/model from .env
 llm = get_llm("gemini")              # or pick a provider explicitly
 ```
 
+Rate limits: Groq and Gemini both retry `429`, `5xx` and timeouts with exponential backoff and honour the provider's `Retry-After`. `get_llm()` sets how many retries from `LLM_MAX_RETRIES` (default 5; pass `max_retries=` to override one model).
+
 ## Web search
 
 Use `tools.search.search()`; it hides which provider answered:
@@ -73,6 +83,41 @@ sources = [r.to_source() for r in results]        # -> core.models.Source
 ```
 
 Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, quota, bad key, network error, timeout) or returns nothing, DuckDuckGo (`ddgs`) is used automatically (a failure is logged as a warning, an empty result at info level). Each provider gets at most `SEARCH_TIMEOUT` seconds. `SearchError` is raised only if every provider fails. With no `TAVILY_API_KEY`, search runs on DuckDuckGo alone.
+
+A provider that answers `429` is retried first: up to `SEARCH_MAX_RETRIES` times (default 2), waiting about 1 s, then 2 s, 4 s... (at most 8 s, with jitter) before falling back. A provider that asks for a longer wait (`Retry-After` over 8 s) is not retried: the chain falls back at once. Other failures fall back at once. The backoff helpers live in `core/retry.py`.
+
+### Disk cache
+
+Search results and fetched page text are cached in `data/cache.sqlite` (`CACHE_DB`), so re-running a topic during development or evaluation spends no search quota and downloads nothing again until entries are older than `CACHE_TTL_HOURS` (7 days). Only full answers from the first search provider and readable pages are cached; short, empty, failed and fallback answers are retried. References show when each page was actually downloaded. Turn it off with `CACHE_ENABLED=false`, or manage it from the command line:
+
+```bash
+uv run python -m tools.cache stats                       # entries per namespace
+uv run python -m tools.cache clear                       # empty it (or --namespace search|page)
+uv run python -m tools.cache prune                       # delete expired entries
+```
+
+Clear the `search` namespace when you want fresh results for a query before the TTL runs out.
+
+## Knowledge base: chunks and embeddings
+
+A finished report is split into chunks that keep where their text came from, then embedded:
+
+```python
+from kb.chunker import chunk_report
+from kb.embeddings import get_embeddings
+
+chunks = chunk_report(report)                  # never crosses a section; ~1200 chars each
+chunks[0].section_id, chunks[0].section_title  # "market-size", "Market size"
+chunks[0].source_ids, chunks[0].source_urls    # only the sources this chunk's claims cite
+documents = [c.to_document() for c in chunks]  # LangChain Documents, flat metadata
+
+embeddings = get_embeddings()                  # bge-small by default (LangChain `Embeddings`)
+vectors = embeddings.embed_documents([d.page_content for d in documents])
+```
+
+- Chunk ids are `<section_id>#<n>`, so after a section is edited only its chunks change (`chunk_section(section, report.sources)`).
+- Claims stay whole where possible; a claim longer than a chunk is split at sentence ends, and every piece keeps its sources and inline `[S1]` markers.
+- The embeddings provider is swappable through config: `EMBEDDINGS_PROVIDER=huggingface` (local `BAAI/bge-small-en-v1.5`, no key, downloaded once, about 130 MB) or `gemini` (uses `GOOGLE_API_KEY`). Changing the model changes the vector space, so build the knowledge base again after switching.
 
 ## Run the API
 
@@ -110,6 +155,7 @@ curl -i -X POST http://127.0.0.1:8000/research/<thread_id>/outline \
 curl http://127.0.0.1:8000/research/<thread_id>
 # {"thread_id": "...", "status": "completed", "topic": "...", "outline": {...},
 #  "report": {...}, "version": 1, "errors": [], "error": null}
+# a failed run: "error": {"code": "RUN_FAILED", "message": "run failed; details are in the server log"}
 ```
 
 `status` is read from the run's checkpoint and is one of:
@@ -119,22 +165,40 @@ curl http://127.0.0.1:8000/research/<thread_id>
 | `awaiting_approval` | The outline is ready and waits for step 2; nothing runs until then. `report` lists the planned sections, with no claims |
 | `running`           | Search, reading, writing and verification are in progress          |
 | `completed`         | The run finished; `report` holds the report                        |
-| `failed`            | The run raised an error, or stopped when the server did; `error` explains briefly (details are in the server log) and `outline` is kept |
+| `failed`            | The run raised an error (`error.code` `RUN_FAILED`), or stopped when the server did (`RUN_STOPPED`); details are in the server log and `outline` is kept |
 
-The report is checked for citation integrity before it is returned: if a claim cites a source the report does not hold, `report` is `null` and `error` says so (status and outline are still returned; the details are in the server log). `GET /health` returns `{"status": "ok"}`.
+The report is checked for citation integrity before it is returned: if a claim cites a source the report does not hold, `report` is `null` and `error.code` is `INTEGRITY_FAILED` (status and outline are still returned; the details are in the server log). `GET /health` returns `{"status": "ok"}`.
 
 At most 8 runs can execute at once (`MAX_ACTIVE_RUNS` in `api/runs.py`): a run counts while its planner runs (step 1) and from its outline decision until it finishes (step 2). Runs waiting for approval don't count. Beyond the cap, steps 1 and 2 return `429`.
 
-Error responses:
+Every error response has the same body (`api/errors.py`); `fields` appears only on `422`:
 
-| Code  | When                                                                   |
-|-------|------------------------------------------------------------------------|
-| `404` | Unknown `thread_id` (GET or outline decision)                          |
-| `409` | Outline decision for a run that is not waiting for one (already approved, running or finished) |
-| `422` | Invalid body: for step 1 a missing, non-string, blank or > 500-character `topic`; for step 2 an unknown `decision`, `edit` without sections, `approve` with sections; unknown fields in either |
-| `429` | 8 runs are already executing; try again later                         |
-| `502` | The planner returned an unusable outline after its retries, or the LLM provider failed (network, rate limit...); fixed message, details in the server log |
-| `503` | A required API key is missing (e.g. `GROQ_API_KEY`); the message names the variable |
+```json
+{"error": {"code": "VALIDATION_ERROR",
+           "message": "The request is invalid; see fields.",
+           "fields": [{"loc": ["body", "topic"], "message": "String should have at least 1 character"}]}}
+```
+
+| Status | `code`                  | When |
+|--------|-------------------------|------|
+| `404`  | `NOT_FOUND`             | Unknown `thread_id` (GET or outline decision) or unknown route |
+| `405`  | `METHOD_NOT_ALLOWED`    | Wrong HTTP method; see the `Allow` header |
+| `409`  | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one (already approved, running or finished) |
+| `422`  | `VALIDATION_ERROR`      | Invalid body: for step 1 a missing, non-string, blank or > 500-character `topic`; for step 2 an unknown `decision`, `edit` without sections, `approve` with sections; unknown fields in either. `fields` gives each location and pydantic's reason, without the submitted value |
+| `429`  | `TOO_MANY_RUNS`         | 8 runs are already executing; try again later |
+| `500`  | `INTERNAL_ERROR`        | A bug; the traceback is in the server log |
+| `502`  | `PLANNER_ERROR`         | The planner returned an unusable outline after its retries |
+| `502`  | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
+| `503`  | `PROVIDER_RATE_LIMITED` | The LLM provider still answered `429` after `LLM_MAX_RETRIES` backoff retries; wait for `Retry-After` (the provider's value, else 60 s) |
+| `503`  | `PROVIDER_AUTH_FAILED`  | The LLM provider refused the key or account (`401`/`403`: bad key, API not enabled, region or billing); retrying won't help until it is fixed |
+| `503`  | `CONFIG_ERROR`          | A required API key is missing; the message names the variable (e.g. `GROQ_API_KEY`) |
+| other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
+
+Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 only (the planner runs inside the request). A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
+
+Treat the `code` values as the API contract: clients should branch on `code` (and `Retry-After`), not on `message`.
+
+**Migrating from the old error body:** before T022, errors were `{"detail": "..."}` (and FastAPI's list for `422`). Read `error.code` / `error.message` instead of `detail`, and `error.fields` instead of the `422` list. `RunResponse.error` changed from a string to the same `{code, message}` object.
 
 ## Contributing
 

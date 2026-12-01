@@ -1,6 +1,7 @@
 """Reader node tests (T009) with a fake page reader; no network calls are made."""
 
 import threading
+from datetime import datetime, timezone
 
 import pytest
 from langchain_core.callbacks import BaseCallbackHandler
@@ -21,7 +22,7 @@ from agents.research.state import (
     new_research_state,
 )
 from core.models import Source
-from tools.fetch import FetchError
+from tools.fetch import FetchError, PageText
 from tools.search import SearchResult
 
 TOPIC = "EVs in India"
@@ -177,10 +178,21 @@ def test_invalid_node_arguments_are_rejected():
 
 
 def test_default_node_uses_tools_fetch(monkeypatch):
+    fetched_at = datetime(2026, 11, 20, tzinfo=timezone.utc)  # e.g. an older cached copy
     monkeypatch.setattr(reader_module, "_read_page", REAL_READ_PAGE)  # undo conftest's offline stub
-    monkeypatch.setattr("tools.fetch.read_page", lambda url: f"fetched {url}")  # ...but keep the network faked
+    monkeypatch.setattr(  # ...but keep the network faked
+        "tools.fetch.read_page_entry", lambda url: PageText(text=f"fetched {url}", fetched_at=fetched_at)
+    )
     update = reader_module.reader(state_with([src(1)], {"market": ["S1"]}))
     assert update["sources"]["S1"].content == "fetched https://site1.com/page"
+    assert update["sources"]["S1"].retrieved_at == fetched_at  # the real download date
+
+
+def test_plain_str_read_fn_keeps_retrieved_at():
+    state = state_with([src(1)], {"market": ["S1"]})
+    before = state["sources"]["S1"].retrieved_at
+    update = make_reader_node(read_fn=lambda url: "text")(state)
+    assert update["sources"]["S1"].retrieved_at == before
 
 
 def test_default_reader_is_offline_in_tests():
@@ -216,6 +228,7 @@ def test_graph_search_then_read_attaches_text_to_source_ids():
             "search": make_search_node(fake_search),
             "reader": make_reader_node(FakeReader()),
             "writer": stubs.writer,  # the real writer needs an LLM
+            "verify": stubs.verify,
         },
         checkpointer=InMemorySaver(serde=checkpoint_serde()),
     )

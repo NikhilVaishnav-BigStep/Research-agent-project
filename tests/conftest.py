@@ -6,7 +6,7 @@ from langsmith.utils import get_env_var
 from core import config
 from agents.research import reader as reader_node
 from agents.research import search as search_node
-from tools import search
+from tools import cache, search
 from tools.fetch import FetchError
 
 
@@ -34,12 +34,18 @@ def isolated_env(monkeypatch, tmp_path):
     for name in config.Settings.model_fields:
         monkeypatch.delenv(name.upper(), raising=False)
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / ".env")
+    # The disk cache (T016) is off in tests, and points at a temp file in case a test
+    # turns it on, so tests never read or write data/cache.sqlite.
+    monkeypatch.setenv("CACHE_ENABLED", "false")
+    monkeypatch.setenv("CACHE_DB", str(tmp_path / "cache.sqlite"))
     config.get_settings.cache_clear()
     search._default_search.cache_clear()
+    cache._default_cache.cache_clear()
     get_env_var.cache_clear()
     yield
     config.get_settings.cache_clear()
     search._default_search.cache_clear()
+    cache._default_cache.cache_clear()
     os.environ.clear()
     os.environ.update(saved_env)  # undo anything load_dotenv() exported
     get_env_var.cache_clear()  # LangSmith's env cache must not leak "tracing on" into other tests

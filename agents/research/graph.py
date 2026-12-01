@@ -8,10 +8,11 @@
     graph = build_research_graph()               # or build and invoke it yourself
     result = graph.invoke(new_research_state("EVs in India"))
 
-The planner (T007), search (T008), reader (T009) and writer (T010) nodes are
-real; verify is still a stub from agents/research/stubs.py until its ticket
-lands. Pass `nodes=` to override any node, e.g. `{"planner": stubs.planner,
-"search": stubs.search, "writer": stubs.writer}` to run without an LLM or network.
+All nodes are real: planner (T007), search (T008), reader (T009), writer (T010)
+and verify (T014). Pass `nodes=` to override any node, e.g. `{"planner":
+stubs.planner, "search": stubs.search, "writer": stubs.writer, "verify":
+stubs.verify}` to run without an LLM or network. Compile the finished state into a
+report with `agents.research.compile.report_markdown(result)` (T011).
 
 With `outline_approval=True` (opt-in; it needs a checkpointer), the run pauses after
 the planner for outline approval (T017, see agents/research/approval.py) and
@@ -30,12 +31,12 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
-from agents.research import stubs
 from agents.research.approval import approve_outline
 from agents.research.planner import PlannerError, planner
 from agents.research.reader import reader
 from agents.research.search import search
 from agents.research.state import ResearchState, new_research_state
+from agents.research.verify import verify
 from agents.research.writer import writer
 from core.tracing import run_config
 
@@ -52,11 +53,12 @@ DEFAULT_NODES: dict[str, NodeFn] = {
     "search": search,
     "reader": reader,
     "writer": writer,
-    "verify": stubs.verify,
+    "verify": verify,
 }
 
 # The planner retries only on PlannerError (unusable LLM output). Provider errors
-# (rate limits, 5xx) are already retried by the provider SDK, and auth/bad-request
+# (rate limits, 5xx) are already retried with backoff by the provider SDK
+# (`LLM_MAX_RETRIES`, see core/llm.py), and auth/bad-request
 # errors (401/400/404) must fail fast, so the graph does not retry them again.
 DEFAULT_RETRY_POLICIES: dict[str, RetryPolicy] = {
     "planner": RetryPolicy(max_attempts=3, retry_on=PlannerError),

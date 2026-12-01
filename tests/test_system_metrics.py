@@ -113,7 +113,7 @@ def test_missing_langsmith_key_raises():
 
 def test_search_and_page_reads_are_traced_as_tools():
     assert is_traceable_function(search.search)
-    assert is_traceable_function(fetch.read_page)
+    assert is_traceable_function(fetch.read_page_entry)  # read_page and the reader both go through it
 
 
 # --- saving results ------------------------------------------------------------------

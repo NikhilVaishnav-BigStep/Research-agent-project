@@ -23,8 +23,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 
 DEFAULT_CHECKPOINT_DB = Path("data/checkpoints.sqlite")
+DEFAULT_CACHE_DB = Path("data/cache.sqlite")
 
 LLMProvider = Literal["groq", "gemini"]
+EmbeddingsProvider = Literal["huggingface", "gemini"]
 SearchProviderName = Literal["tavily", "ddgs"]
 
 
@@ -40,6 +42,12 @@ class Settings(BaseSettings):
     # --- LLM selection ---
     llm_provider: LLMProvider = "groq"
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    llm_max_retries: int = Field(
+        default=5,
+        ge=0,
+        le=10,
+        description="Retries per LLM call on 429/5xx/timeouts; the provider SDK backs off exponentially.",
+    )
 
     # --- Groq ---
     groq_api_key: SecretStr | None = None
@@ -48,6 +56,13 @@ class Settings(BaseSettings):
     # --- Google Gemini ---
     google_api_key: SecretStr | None = None
     gemini_model: str = "gemini-2.5-flash"
+
+    # --- Embeddings for the knowledge base (T032) ---
+    # huggingface: a local sentence-transformers model (no key, downloaded once on first use).
+    # gemini: Google's embedding API (needs GOOGLE_API_KEY).
+    embeddings_provider: EmbeddingsProvider = "huggingface"
+    hf_embeddings_model: str = Field(default="BAAI/bge-small-en-v1.5", min_length=1)
+    gemini_embeddings_model: str = Field(default="gemini-embedding-001", min_length=1)
 
     # --- Web search ---
     # Providers tried in order; the next one is used when one fails or returns nothing.
@@ -58,11 +73,25 @@ class Settings(BaseSettings):
     search_timeout: float = Field(
         default=10.0, gt=0, description="Max seconds each search provider gets before the next one is tried."
     )
+    search_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=10,
+        description="Retries (exponential backoff) when a search provider answers 429, before the next one is tried.",
+    )
     tavily_api_key: SecretStr | None = None
 
     # --- LangGraph checkpoints (pause/resume runs by thread_id) ---
     # Relative paths are resolved against the project root.
     checkpoint_db: Path = DEFAULT_CHECKPOINT_DB
+
+    # --- Disk cache for search results and fetched pages (T016) ---
+    # Saves free-tier search quota and page downloads when the same queries and URLs
+    # come up again (re-runs during development, evaluation). Relative paths are
+    # resolved against the project root. Clear it with `python -m tools.cache clear`.
+    cache_enabled: bool = True
+    cache_db: Path = DEFAULT_CACHE_DB
+    cache_ttl_hours: float = Field(default=168.0, gt=0, description="Entries older than this are refetched.")
 
     # --- LangSmith tracing (the LangSmith SDK also reads these straight from the environment) ---
     langsmith_tracing: bool = False
@@ -96,14 +125,26 @@ class Settings(BaseSettings):
         An empty `CHECKPOINT_DB=` counts as unset, like the API keys: pydantic reads it
         as `Path(".")`, which would point at the project root directory itself.
         """
-        path = self.checkpoint_db.expanduser()
-        if str(path).strip() in ("", "."):
-            path = DEFAULT_CHECKPOINT_DB
-        return path if path.is_absolute() else PROJECT_ROOT / path
+        return _resolve_db_path(self.checkpoint_db, DEFAULT_CHECKPOINT_DB)
+
+    def cache_db_path(self) -> Path:
+        """Absolute path of the disk cache (same rules as `checkpoint_db_path`)."""
+        return _resolve_db_path(self.cache_db, DEFAULT_CACHE_DB)
+
+    def embeddings_model_for(self, provider: EmbeddingsProvider) -> str:
+        """Return the configured embeddings model name for `provider`."""
+        return {"huggingface": self.hf_embeddings_model, "gemini": self.gemini_embeddings_model}[provider]
 
     def model_for(self, provider: LLMProvider) -> str:
         """Return the configured model name for `provider`."""
         return {"groq": self.groq_model, "gemini": self.gemini_model}[provider]
+
+
+def _resolve_db_path(path: Path, default: Path) -> Path:
+    path = path.expanduser()
+    if str(path).strip() in ("", "."):
+        path = default
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 @lru_cache
