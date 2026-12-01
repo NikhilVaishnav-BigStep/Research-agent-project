@@ -43,6 +43,9 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `TAVILY_API_KEY`    | –                         | Tavily key; Tavily is skipped when empty     |
 | `CHECKPOINT_DB`     | `data/checkpoints.sqlite` | SQLite file for paused/resumable runs (relative to project root) |
+| `CACHE_ENABLED`     | `true`                    | Cache search results and fetched pages on disk |
+| `CACHE_DB`          | `data/cache.sqlite`       | SQLite file for the cache (relative to project root) |
+| `CACHE_TTL_HOURS`   | `168`                     | Cached entries older than this are fetched again |
 | `LANGSMITH_TRACING` | `false`                   | Enable LangSmith tracing                     |
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
@@ -73,6 +76,18 @@ sources = [r.to_source() for r in results]        # -> core.models.Source
 ```
 
 Providers are tried in `SEARCH_PROVIDERS` order. If Tavily fails (rate limit, quota, bad key, network error, timeout) or returns nothing, DuckDuckGo (`ddgs`) is used automatically (a failure is logged as a warning, an empty result at info level). Each provider gets at most `SEARCH_TIMEOUT` seconds. `SearchError` is raised only if every provider fails. With no `TAVILY_API_KEY`, search runs on DuckDuckGo alone.
+
+### Disk cache
+
+Search results and fetched page text are cached in `data/cache.sqlite` (`CACHE_DB`), so re-running a topic during development or evaluation spends no search quota and downloads nothing again until entries are older than `CACHE_TTL_HOURS` (7 days). Only successes are cached; failures and empty results are retried. Turn it off with `CACHE_ENABLED=false`, or manage it from the command line:
+
+```bash
+uv run python -m tools.cache stats                       # entries per namespace
+uv run python -m tools.cache clear                       # empty it (or --namespace search|page)
+uv run python -m tools.cache prune                       # delete expired entries
+```
+
+Clear the `search` namespace when you want fresh results for a query before the TTL runs out.
 
 ## Run the API
 

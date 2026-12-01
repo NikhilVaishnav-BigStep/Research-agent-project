@@ -23,6 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 
 DEFAULT_CHECKPOINT_DB = Path("data/checkpoints.sqlite")
+DEFAULT_CACHE_DB = Path("data/cache.sqlite")
 
 LLMProvider = Literal["groq", "gemini"]
 SearchProviderName = Literal["tavily", "ddgs"]
@@ -64,6 +65,14 @@ class Settings(BaseSettings):
     # Relative paths are resolved against the project root.
     checkpoint_db: Path = DEFAULT_CHECKPOINT_DB
 
+    # --- Disk cache for search results and fetched pages (T016) ---
+    # Saves free-tier search quota and page downloads when the same queries and URLs
+    # come up again (re-runs during development, evaluation). Relative paths are
+    # resolved against the project root. Clear it with `python -m tools.cache clear`.
+    cache_enabled: bool = True
+    cache_db: Path = DEFAULT_CACHE_DB
+    cache_ttl_hours: float = Field(default=168.0, gt=0, description="Entries older than this are refetched.")
+
     # --- LangSmith tracing (the LangSmith SDK also reads these straight from the environment) ---
     langsmith_tracing: bool = False
     langsmith_api_key: SecretStr | None = None
@@ -96,14 +105,22 @@ class Settings(BaseSettings):
         An empty `CHECKPOINT_DB=` counts as unset, like the API keys: pydantic reads it
         as `Path(".")`, which would point at the project root directory itself.
         """
-        path = self.checkpoint_db.expanduser()
-        if str(path).strip() in ("", "."):
-            path = DEFAULT_CHECKPOINT_DB
-        return path if path.is_absolute() else PROJECT_ROOT / path
+        return _resolve_db_path(self.checkpoint_db, DEFAULT_CHECKPOINT_DB)
+
+    def cache_db_path(self) -> Path:
+        """Absolute path of the disk cache (same rules as `checkpoint_db_path`)."""
+        return _resolve_db_path(self.cache_db, DEFAULT_CACHE_DB)
 
     def model_for(self, provider: LLMProvider) -> str:
         """Return the configured model name for `provider`."""
         return {"groq": self.groq_model, "gemini": self.gemini_model}[provider]
+
+
+def _resolve_db_path(path: Path, default: Path) -> Path:
+    path = path.expanduser()
+    if str(path).strip() in ("", "."):
+        path = default
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 @lru_cache

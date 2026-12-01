@@ -10,6 +10,13 @@ comments). `read_page` does both and raises `FetchError` when the page cannot be
 fetched or has no readable text. Every failure the caller should treat as "this
 source is unreadable" is a `FetchError`; anything else is a bug and propagates.
 
+Caching (T016): `read_page` stores the extracted text in the disk cache
+(`tools.cache`) under the normalized URL, so a page read again within
+`CACHE_TTL_HOURS` is not downloaded again. Only readable pages are cached; a
+`FetchError` is never cached, so unreadable pages are retried. A cache hit skips the
+network entirely (and so the public-host check, which already passed when the page
+was first fetched).
+
 Safety: URLs come from web search results, so they are untrusted. Only http(s)
 URLs whose host resolves to public IP addresses are fetched, and every redirect
 hop is checked again, so a result cannot make the agent read localhost or a
@@ -22,9 +29,13 @@ import ipaddress
 import re
 import socket
 import time
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+
+from core.models import normalize_url
+from tools.cache import PAGE_NAMESPACE, DiskCache, get_cache
 
 DEFAULT_TIMEOUT = 10.0  # httpx timeout for each step (connect, each read), not the whole download
 MAX_FETCH_SECONDS = 20.0  # wall-clock limit for one whole download, redirects included
@@ -152,15 +163,32 @@ def extract_text(html: str, url: str | None = None) -> str:
     return (text or "").strip()
 
 
-def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
-    """Fetch `url` and return its main text.
+# Default for `cache=`: use the cache configured by the settings.
+USE_SETTINGS: Any = object()
+
+
+def read_page(url: str, *, timeout: float = DEFAULT_TIMEOUT, cache: DiskCache | None = USE_SETTINGS) -> str:
+    """Fetch `url` and return its main text (from the disk cache when it holds the page).
+
+    Args:
+        cache: Disk cache to use; by default the configured one (None if disabled).
+            Pass None to bypass it.
 
     Raises:
         FetchError: The page could not be fetched or has no readable text.
     """
+    if cache is USE_SETTINGS:
+        cache = get_cache()
+    key = normalize_url(url)
+    if cache is not None:
+        cached = cache.get(PAGE_NAMESPACE, key)
+        if isinstance(cached, str) and cached.strip():
+            return cached
     text = extract_text(fetch_html(url, timeout=timeout), url)
     if not text:
         raise FetchError("no readable text on the page")
+    if cache is not None:
+        cache.set(PAGE_NAMESPACE, key, text)
     return text
 
 

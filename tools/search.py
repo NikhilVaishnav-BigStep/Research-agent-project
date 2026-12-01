@@ -15,6 +15,11 @@ fails (rate limit, quota exhausted, bad key, HTTP/network error, or no answer wi
 raised only when every provider fails. Tavily is skipped with a warning when
 `TAVILY_API_KEY` is not set, so DuckDuckGo alone works with no keys at all.
 
+Results are cached on disk (`tools.cache`, T016) under the provider chain, the query
+and `k`, so a repeated search costs no provider quota until the entry expires
+(`CACHE_TTL_HOURS`). Only non-empty results are cached; empty results and failures are
+always retried. `CACHE_ENABLED=false` turns this off.
+
 Only provider/network failures trigger fallback: adapters translate their library's
 errors into `SearchProviderError`, and `OSError` covers connection errors and timeouts.
 Any other exception is a bug and propagates.
@@ -34,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
 from core.config import ConfigError, SearchProviderName, Settings, get_settings
 from core.models import Source, normalize_url
+from tools.cache import SEARCH_NAMESPACE, DiskCache, get_cache
 
 logger = logging.getLogger(__name__)
 
@@ -297,16 +303,47 @@ def _default_search() -> FallbackSearch:
     return get_search_provider()
 
 
-def search(query: str, k: int = 5, *, settings: Settings | None = None) -> list[SearchResult]:
+# Default for `cache=`: use the cache configured by the settings.
+USE_SETTINGS: Any = object()
+
+
+def search(
+    query: str,
+    k: int = 5,
+    *,
+    settings: Settings | None = None,
+    cache: DiskCache | None = USE_SETTINGS,
+) -> list[SearchResult]:
     """Search the web for `query` and return up to `k` results, falling back across providers.
+
+    Args:
+        cache: Disk cache to use; by default the one from `settings` (None if disabled).
+            Pass None to bypass it.
 
     Raises:
         ValueError: Empty query or k < 1.
         ConfigError: No usable provider is configured.
         SearchError: Every provider failed.
     """
+    _check_args(query, k)
     chain = get_search_provider(settings) if settings else _default_search()
-    return chain.search(query, k)
+    if cache is USE_SETTINGS:
+        cache = get_cache(settings)
+    key = [chain.name, " ".join(query.split()), k]
+    if cache is not None:
+        cached = cache.get(SEARCH_NAMESPACE, key)
+        if cached is not None:
+            try:
+                results = [SearchResult.model_validate(item) for item in cached]
+            except (ValidationError, TypeError):
+                logger.warning("Ignoring an unreadable cached search entry for %r", query)
+            else:
+                logger.debug("Search cache hit for %r (%d results)", query, len(results))
+                return results
+    results = chain.search(query, k)
+    if cache is not None and results:
+        cache.set(SEARCH_NAMESPACE, key, [r.model_dump(mode="json") for r in results])
+    return results
 
 
 __all__ = [
