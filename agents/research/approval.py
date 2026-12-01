@@ -25,6 +25,7 @@ an ID -> value map, so `{}` resumes nothing and the run stays paused.
 from collections.abc import Sequence
 from typing import Any, Literal
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command, Overwrite, interrupt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -96,17 +97,27 @@ def approve_outline(state: ResearchState) -> dict[str, Any]:
     }
 
 
-def thread_config(thread_id: str) -> dict[str, Any]:
-    return {"configurable": {"thread_id": thread_id}}
+def thread_config(thread_id: str, config: RunnableConfig | None = None) -> RunnableConfig:
+    """Config that targets `thread_id`; `config` (e.g. `core.tracing.run_config(...)`) is kept,
+    so tags and metadata still reach LangSmith."""
+    config = dict(config or {})
+    config["configurable"] = {**config.get("configurable", {}), "thread_id": thread_id}
+    return config
 
 
-def start_research(graph, topic: str, thread_id: str) -> dict[str, Any]:
+def start_research(
+    graph, topic: str, thread_id: str, *, config: RunnableConfig | None = None
+) -> dict[str, Any]:
     """Start a run; it pauses at outline approval (see `result["__interrupt__"]`)."""
-    return graph.invoke(new_research_state(topic), thread_config(thread_id))
+    return graph.invoke(new_research_state(topic), thread_config(thread_id, config))
 
 
 def submit_outline_decision(
-    graph, thread_id: str, sections: Sequence[OutlineSection | dict[str, Any]] | None = None
+    graph,
+    thread_id: str,
+    sections: Sequence[OutlineSection | dict[str, Any]] | None = None,
+    *,
+    config: RunnableConfig | None = None,
 ) -> dict[str, Any]:
     """Resume a paused run: approve (`sections=None`) or continue with the edited sections."""
     resume: dict[str, Any] = {"decision": "approve"}
@@ -117,7 +128,7 @@ def submit_outline_decision(
                 s.model_dump() if isinstance(s, OutlineSection) else dict(s) for s in sections
             ],
         }
-    return graph.invoke(Command(resume=resume), thread_config(thread_id))
+    return graph.invoke(Command(resume=resume), thread_config(thread_id, config))
 
 
 def pending_outline_request(graph, thread_id: str) -> dict[str, Any] | None:
