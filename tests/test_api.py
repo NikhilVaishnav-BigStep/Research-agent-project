@@ -376,14 +376,14 @@ def _auth_errors():
 
 
 @pytest.mark.parametrize("error", _auth_errors(), ids=["groq-401", "groq-403", "gemini-401"])
-def test_rejected_api_key_is_a_config_error_not_retry_later(error):
+def test_rejected_api_key_is_its_own_error_not_retry_later(error):
     # A bad key is not fixed by retrying, so it is not PROVIDER_ERROR ("try again later").
     def planner(state):
         raise error
 
     response = client_for({"planner": planner}).post("/research", json={"topic": "EVs"})
 
-    assert error_of(response, 503, "CONFIG_ERROR")["message"] == PROVIDER_AUTH
+    assert error_of(response, 503, "PROVIDER_AUTH_FAILED")["message"] == PROVIDER_AUTH
     assert "retry-after" not in response.headers
     assert "Invalid API Key" not in response.text and "not valid" not in response.text
 

@@ -100,11 +100,12 @@ class ProviderRateLimitedError(ProviderError):
 
 
 class ProviderAuthError(ProviderError):
-    """The provider rejected the API key (401/403). Not retryable: the API answers 503
-    `CONFIG_ERROR`, since fixing it means changing the server's configuration."""
+    """The provider refused the request with 401/403: a bad key, or an account without
+    access (e.g. API not enabled, region or billing). Retrying won't help: the API answers
+    503 `PROVIDER_AUTH_FAILED`."""
 
     def __init__(self) -> None:
-        super().__init__("provider rejected the API key")
+        super().__init__("provider refused the credentials")
 
 
 class RunNotFoundError(LookupError):
@@ -173,7 +174,7 @@ class ResearchRuns:
             PlannerError: the LLM never returned a usable outline.
             ConfigError: a required API key is missing.
             ProviderRateLimitedError: the LLM provider still answered 429 after backoff.
-            ProviderAuthError: the LLM provider rejected the API key (401/403).
+            ProviderAuthError: the LLM provider refused the key or account (401/403).
             ProviderError: the LLM provider failed (network, 5xx...).
         """
         thread_id = str(uuid4())

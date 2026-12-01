@@ -354,6 +354,24 @@ def test_exhausted_retries_fall_back_to_next_provider(caplog):
     assert "retry 1/2" in caplog.text and "retry 2/2" in caplog.text
 
 
+def test_retry_after_over_the_cap_falls_back_at_once(caplog):
+    # Tavily and ddgs don't send Retry-After today; a provider that does and asks for
+    # longer than the cap is not retried (an 8 s wait would only earn another 429).
+    from types import SimpleNamespace
+
+    cause = RuntimeError("HTTP 429")
+    cause.response = SimpleNamespace(headers={"retry-after": "30"})  # what the provider's SDK error carries
+    error = SearchRateLimitError("429")
+    error.__cause__ = cause
+    limited = StubProvider("a", error=error)
+    other = StubProvider("b", results=[result(2)])
+    chain = FallbackSearch([limited, other], max_retries=2, backoff_cap=8, sleep=pytest.fail)
+    with caplog.at_level(logging.WARNING):
+        assert chain.search("q") == [result(2)]
+    assert (limited.calls, other.calls) == (1, 1)
+    assert "Retry-After 30s is over the 8s cap" in caplog.text
+
+
 def test_all_providers_rate_limited_raise_search_error():
     chain = FallbackSearch(
         [StubProvider("a", error=SearchRateLimitError("429")), StubProvider("b", error=SearchRateLimitError("429"))],

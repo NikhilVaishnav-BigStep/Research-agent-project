@@ -23,7 +23,7 @@ Done when: **the API answers every error in one common format, and 429s from the
 5. **Run errors use the same shape:** `RunResponse.error` becomes `{code, message}` with `RUN_FAILED`, `RUN_STOPPED`, `INTEGRITY_FAILED`. A failed run can't say *why* it failed: LangGraph stores a task's error as a string repr in the checkpoint, so its type is gone. Details stay in the server log.
 6. **Upstream rate limit while starting a run → 503 `PROVIDER_RATE_LIMITED`,** not 429: the client did nothing wrong. `Retry-After` is the provider's value when it gave one, else 60 s (free-tier limits are per minute).
 7. **Fix:** `is_provider_error` also matches LangChain's `ModelError` and `langchain_google_genai` errors, so Gemini failures are 502, not 500.
-8. **A rejected API key (401/403) is 503 `CONFIG_ERROR`,** not 502 "try again later": retrying can't fix it.
+8. **A provider 401/403 is 503 `PROVIDER_AUTH_FAILED`,** not 502 "try again later": retrying can't fix it. It has its own code rather than `CONFIG_ERROR` (missing setting) so clients can tell the two apart without parsing the message, and its message says "key or account access", since a 403 can also mean the API isn't enabled, a region restriction or billing.
 9. **Scope: provider errors are classified only while a run starts** (`POST /research`, the planner, inside the request). Search, writer and verify run in a background task after approval; a provider failure there (including a 429 that outlasts the SDK backoff) ends the run as `RUN_FAILED`, because the checkpoint keeps only a string repr of the error.
 
 ## Follow-ups (not in this PR)
@@ -39,7 +39,7 @@ All additive except the API error body (`detail` → `error`), which has no cons
 - `get_llm`: `LLM_MAX_RETRIES` reaches Groq (`max_retries`) and Gemini (attempts `n + 1`); explicit `max_retries=` still wins. A real `ChatGroq` against an `httpx.MockTransport` answering 429, 429, 200 succeeds after 2 backoffs (sleep patched).
 - Search: Tavily 429 → `SearchRateLimitError`; the chain retries with growing delays then succeeds; retries exhausted → falls back to ddgs; other errors don't retry; setting wired by `get_search_provider`.
 - API: every error status returns the common body (422 with `fields`, 404 unknown run and unknown route, 405, 409, 429, 502 × 2, 503 × 3 incl. `Retry-After` and a rejected key, 500 with `raise_server_exceptions=False`, since Starlette re-raises after the 500 response); per-route OpenAPI error sets; `RunResponse.error` codes.
-- `core/retry.py`: `Retry-After` over the cap gives up at once; `is_auth_error` for 401/403.
+- `core/retry.py`: `Retry-After` over the cap gives up at once (also through `FallbackSearch`: falls back with no wait); `is_auth_error` for 401/403.
 - Gemini: a real `ChatGoogleGenerativeAI` against an `httpx.MockTransport` answering 429, 429, 200 succeeds; `max_retries` 0 and 2 make exactly 1 and 3 calls.
 
 ## Also fixed on the way

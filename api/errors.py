@@ -17,7 +17,8 @@ Every non-2xx response has this body (`fields` only for 422):
 | 502    | `PLANNER_ERROR`         | The LLM never returned a usable outline |
 | 502    | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
 | 503    | `PROVIDER_RATE_LIMITED` | The LLM provider still answered 429 after the SDK's backoff; see `Retry-After` |
-| 503    | `CONFIG_ERROR`          | A required setting (e.g. an API key) is missing, or the provider rejected the key (401/403) |
+| 503    | `PROVIDER_AUTH_FAILED`  | The LLM provider refused the key or account (401/403); retrying won't help |
+| 503    | `CONFIG_ERROR`          | A required setting (e.g. an API key) is missing |
 | other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
 
 Provider errors are only classified while a run starts (`POST /research`, the planner).
@@ -55,7 +56,9 @@ from core.config import ConfigError
 PLANNER_ERROR = "The planner could not produce a usable outline. Try again or rephrase the topic."
 PROVIDER_ERROR = "The LLM provider failed or is unavailable. Try again later."
 PROVIDER_RATE_LIMITED = "The LLM provider is rate-limiting requests. Try again after the Retry-After delay."
-PROVIDER_AUTH = "The LLM provider rejected the configured API key. Check the key in the server configuration."
+PROVIDER_AUTH = (
+    "The LLM provider rejected the request (401/403). Check the API key and the account's access to the model."
+)
 TOO_MANY_RUNS = "Too many research runs in progress. Try again later."
 NOT_FOUND = "research run not found"
 VALIDATION_ERROR = "The request is invalid; see fields."
@@ -132,7 +135,7 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ProviderError)
     async def _provider_error(request: Request, exc: ProviderError) -> JSONResponse:
         if isinstance(exc, ProviderAuthError):
-            return error_response(503, "CONFIG_ERROR", PROVIDER_AUTH)
+            return error_response(503, "PROVIDER_AUTH_FAILED", PROVIDER_AUTH)
         if isinstance(exc, ProviderRateLimitedError):
             wait = exc.retry_after if exc.retry_after is not None else DEFAULT_RETRY_AFTER_SECONDS
             headers = {"Retry-After": str(max(1, math.ceil(wait)))}

@@ -151,7 +151,8 @@ Every error response has the same body (`api/errors.py`); `fields` appears only 
 | `502`  | `PLANNER_ERROR`         | The planner returned an unusable outline after its retries |
 | `502`  | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
 | `503`  | `PROVIDER_RATE_LIMITED` | The LLM provider still answered `429` after `LLM_MAX_RETRIES` backoff retries; wait for `Retry-After` (the provider's value, else 60 s) |
-| `503`  | `CONFIG_ERROR`          | A required API key is missing (the message names the variable, e.g. `GROQ_API_KEY`), or the LLM provider rejected the key (`401`/`403`); retrying won't help until the configuration is fixed |
+| `503`  | `PROVIDER_AUTH_FAILED`  | The LLM provider refused the key or account (`401`/`403`: bad key, API not enabled, region or billing); retrying won't help until it is fixed |
+| `503`  | `CONFIG_ERROR`          | A required API key is missing; the message names the variable (e.g. `GROQ_API_KEY`) |
 | other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
 
 Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 only (the planner runs inside the request). A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
