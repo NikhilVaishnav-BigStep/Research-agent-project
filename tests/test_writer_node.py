@@ -590,6 +590,7 @@ def test_writer_llm_calls_stay_in_the_run_trace():
             "search": lambda s: {},
             "reader": lambda s: {},
             "writer": make_writer_node(NamedFakeLLM()),
+            "verify": stubs.verify,  # the real verify needs an LLM
         }
     )
     graph.invoke(state, {"callbacks": [recorder]})
