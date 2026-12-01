@@ -3,6 +3,7 @@
 import re
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.runnables import RunnableLambda
 from langgraph.types import Overwrite
 
@@ -547,3 +548,53 @@ def test_newlines_in_single_line_fields_cannot_forge_prompt_lines():
     title_lines = [line for line in prompt.splitlines() if line.startswith("title:")]
     assert title_lines == ["title: Market"]
     assert prompt.count("</topic>") == 1
+
+
+# ---------------------------------------------------------------- tracing (found reviewing T043)
+
+
+class RunRecorder(BaseCallbackHandler):
+    """Records every chain run the graph's callbacks see, like LangSmith's tracer does."""
+
+    def __init__(self):
+        self.runs: dict = {}  # run_id -> (name, parent_run_id)
+
+    def on_chain_start(self, serialized, inputs, *, run_id, parent_run_id=None, **kwargs):
+        self.runs[run_id] = (kwargs.get("name"), parent_run_id)
+
+    def ancestors(self, run_id):
+        names = []
+        parent = self.runs[run_id][1]
+        while parent in self.runs:
+            names.append(self.runs[parent][0])
+            parent = self.runs[parent][1]
+        return names
+
+
+def test_writer_llm_calls_stay_in_the_run_trace():
+    """LLM calls made in the writer's worker threads must stay inside the run's trace
+    (callbacks / LangSmith), or T043's system metrics miss their calls and tokens."""
+
+    class NamedFakeLLM:
+        def with_structured_output(self, schema):
+            draft = SectionDraft(paragraphs=["Fact [S1]."])
+            return RunnableLambda(lambda m: draft, name="FAKE_LLM_CALL")
+
+    state = make_state(
+        ("Market", ["S1"]), ("Policy", ["S2"]), sources=[source("S1", "a"), source("S2", "b")]
+    )
+    recorder = RunRecorder()
+    graph = build_research_graph(
+        {
+            "planner": lambda s: {},
+            "search": lambda s: {},
+            "reader": lambda s: {},
+            "writer": make_writer_node(NamedFakeLLM()),
+        }
+    )
+    graph.invoke(state, {"callbacks": [recorder]})
+
+    llm_runs = [rid for rid, (name, _) in recorder.runs.items() if name == "FAKE_LLM_CALL"]
+    assert len(llm_runs) == 2  # one per section, both seen by the run's callbacks
+    for rid in llm_runs:
+        assert "writer" in recorder.ancestors(rid)  # nested under the writer node, not orphaned

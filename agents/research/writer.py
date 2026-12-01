@@ -41,6 +41,10 @@ sources, a malformed or failed LLM answer, or no surviving paragraph is left
 `PLANNED` section as unwritten, not as an empty finished one. Sections that are
 already drafted or verified are never rewritten here.
 
+Sections are drafted in parallel with LangChain's `ContextThreadPoolExecutor`, which
+copies the caller's context into each worker, so the LLM calls stay inside the run's
+callbacks and LangSmith trace (T043 system metrics count their calls and tokens).
+
 Failures: `ConfigError` (missing key) is raised before any LLM call. If the LLM call
 fails for some sections but not all, the drafted sections are kept and the failures
 are logged (with a traceback in the module logger); if it fails for every section,
@@ -53,13 +57,15 @@ import html
 import logging
 import re
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
+# Copies the caller's context into each worker thread, so LLM calls made there stay in
+# the run's callbacks / LangSmith trace (a plain ThreadPoolExecutor would drop them).
+from langchain_core.runnables.config import ContextThreadPoolExecutor
 from pydantic import BaseModel, Field, ValidationError
 
 from agents.research.state import ErrorRecord, ResearchState
@@ -335,7 +341,7 @@ def make_writer_node(
                     logger.warning("Writer LLM call failed for %s", section.id, exc_info=True)
                     return exc
 
-            with ThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
+            with ContextThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
                 results = list(pool.map(run, jobs))
 
             failures = [r for r in results if isinstance(r, Exception)]
