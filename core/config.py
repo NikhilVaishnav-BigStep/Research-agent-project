@@ -26,6 +26,7 @@ DEFAULT_CHECKPOINT_DB = Path("data/checkpoints.sqlite")
 DEFAULT_CACHE_DB = Path("data/cache.sqlite")
 
 LLMProvider = Literal["groq", "gemini"]
+EmbeddingsProvider = Literal["huggingface", "gemini"]
 SearchProviderName = Literal["tavily", "ddgs"]
 
 
@@ -55,6 +56,13 @@ class Settings(BaseSettings):
     # --- Google Gemini ---
     google_api_key: SecretStr | None = None
     gemini_model: str = "gemini-2.5-flash"
+
+    # --- Embeddings for the knowledge base (T032) ---
+    # huggingface: a local sentence-transformers model (no key, downloaded once on first use).
+    # gemini: Google's embedding API (needs GOOGLE_API_KEY).
+    embeddings_provider: EmbeddingsProvider = "huggingface"
+    hf_embeddings_model: str = Field(default="BAAI/bge-small-en-v1.5", min_length=1)
+    gemini_embeddings_model: str = Field(default="gemini-embedding-001", min_length=1)
 
     # --- Web search ---
     # Providers tried in order; the next one is used when one fails or returns nothing.
@@ -122,6 +130,10 @@ class Settings(BaseSettings):
     def cache_db_path(self) -> Path:
         """Absolute path of the disk cache (same rules as `checkpoint_db_path`)."""
         return _resolve_db_path(self.cache_db, DEFAULT_CACHE_DB)
+
+    def embeddings_model_for(self, provider: EmbeddingsProvider) -> str:
+        """Return the configured embeddings model name for `provider`."""
+        return {"huggingface": self.hf_embeddings_model, "gemini": self.gemini_embeddings_model}[provider]
 
     def model_for(self, provider: LLMProvider) -> str:
         """Return the configured model name for `provider`."""
