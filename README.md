@@ -40,6 +40,9 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `GROQ_MODEL`        | `llama-3.3-70b-versatile` | Groq model name                              |
 | `GOOGLE_API_KEY`    | –                         | Required when using Gemini                   |
 | `GEMINI_MODEL`      | `gemini-2.5-flash`        | Gemini model name                            |
+| `EMBEDDINGS_PROVIDER` | `huggingface`           | Knowledge-base embeddings: `huggingface` (local sentence-transformers) or `gemini` |
+| `HF_EMBEDDINGS_MODEL` | `BAAI/bge-small-en-v1.5` | Local embeddings model (downloaded on first use) |
+| `GEMINI_EMBEDDINGS_MODEL` | `gemini-embedding-001` | Gemini embeddings model (needs `GOOGLE_API_KEY`) |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
@@ -94,6 +97,27 @@ uv run python -m tools.cache prune                       # delete expired entrie
 ```
 
 Clear the `search` namespace when you want fresh results for a query before the TTL runs out.
+
+## Knowledge base: chunks and embeddings
+
+A finished report is split into chunks that keep where their text came from, then embedded:
+
+```python
+from kb.chunker import chunk_report
+from kb.embeddings import get_embeddings
+
+chunks = chunk_report(report)                  # never crosses a section; ~1200 chars each
+chunks[0].section_id, chunks[0].section_title  # "market-size", "Market size"
+chunks[0].source_ids, chunks[0].source_urls    # only the sources this chunk's claims cite
+documents = [c.to_document() for c in chunks]  # LangChain Documents, flat metadata
+
+embeddings = get_embeddings()                  # bge-small by default (LangChain `Embeddings`)
+vectors = embeddings.embed_documents([d.page_content for d in documents])
+```
+
+- Chunk ids are `<section_id>#<n>`, so after a section is edited only its chunks change (`chunk_section(section, report.sources)`).
+- Claims stay whole where possible; a claim longer than a chunk is split at sentence ends, and every piece keeps its sources and inline `[S1]` markers.
+- The embeddings provider is swappable through config: `EMBEDDINGS_PROVIDER=huggingface` (local `BAAI/bge-small-en-v1.5`, no key, downloaded once, about 130 MB) or `gemini` (uses `GOOGLE_API_KEY`). Changing the model changes the vector space, so build the knowledge base again after switching.
 
 ## Run the API
 
