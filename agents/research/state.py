@@ -45,7 +45,7 @@ When `sections` is replaced vs merged:
   stay untouched. They must never return `Overwrite`.
 """
 
-from typing import Annotated, TypeVar
+from typing import Annotated, Literal, TypeVar
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -116,16 +116,26 @@ class CitationCheck(_Model):
     reason: str = ""
 
 
+VerdictLabel = Literal["supported", "partially_supported", "unsupported"]
+
+
 class ClaimVerification(_Model):
-    """Verify's verdict on one drafted claim."""
+    """Verify's verdict on one drafted claim.
+
+    `label`: `supported` = every statement is backed by a cited source (the claim is
+    kept); `partially_supported` = some cited source backs part of it, but not all of
+    it; `unsupported` = no cited source backs it. Only `supported` claims are kept.
+    """
 
     text: str = Field(description="The claim as drafted, before unsupported citations were removed.")
+    label: VerdictLabel
+    reason: str = Field(min_length=1, description="Why the claim got its label.")
     checks: list[CitationCheck] = Field(default_factory=list, description="One per cited source.")
-    fully_supported: bool = Field(
-        default=False, description="Every statement in the claim is backed by a supporting source."
-    )
     unsupported_parts: list[str] = Field(default_factory=list)
-    kept: bool = Field(description="True if at least one cited source supports the claim.")
+
+    @property
+    def kept(self) -> bool:
+        return self.label == "supported"
 
     @property
     def supported_ids(self) -> list[str]:

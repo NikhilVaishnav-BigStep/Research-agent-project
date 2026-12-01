@@ -16,5 +16,6 @@ For every claim, and for every id in its `cites` that appears in <sources>, retu
 Then, for each claim:
 - fully_supported = true only if every factual statement in the claim is backed by at least one of its supporting passages.
 - unsupported_parts: the statements (short phrases) that no cited passage backs. Empty if fully supported.
+- reason: one sentence explaining the verdict for the whole claim.
 
 Judge only against the given passages. Do not use your own knowledge: a claim that is true in the world but not in the passages is unsupported. Never invent a claim number or a source id.

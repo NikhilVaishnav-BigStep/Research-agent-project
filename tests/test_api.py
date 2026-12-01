@@ -26,12 +26,14 @@ from api.main import NOT_FOUND, PLANNER_ERROR, PROVIDER_ERROR, TOO_MANY_RUNS, cr
 from api.runs import INTEGRITY_ERROR, RUN_FAILED, RUN_STOPPED, ResearchRuns
 from core.models import Claim, SectionStatus, Source
 
-# Stub planner, search, reader and writer: the defaults call an LLM / the web.
+# Stub every node: the defaults call an LLM / the web. Tests that need written claims
+# override "writer"; the stub verify marks drafted sections verified.
 NO_LLM = {
     "planner": stubs.planner,
     "search": stubs.search,
     "reader": stubs.reader,
     "writer": stubs.writer,
+    "verify": stubs.verify,
 }
 
 # The default planner policy without the backoff wait.

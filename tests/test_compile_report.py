@@ -28,7 +28,7 @@ def _state():
         "overview": Section(
             title="Overview",
             claims=[Claim(text="EV sales grew [S1, S2].", source_ids=["S1", "S2"])],
-            status=SectionStatus.DRAFTED,
+            status=SectionStatus.VERIFIED,
         ),
     }
     state["sources"] = {sid: _source(sid, n) for n, sid in enumerate(["S1", "S2", "S3"], start=1)}
@@ -43,7 +43,7 @@ def test_sections_follow_outline_order_and_skip_planned():
 def test_sections_missing_from_outline_come_last():
     state = _state()
     state["sections"]["extra"] = Section(
-        title="Extra", claims=[Claim(text="X [S3].", source_ids=["S3"])], status=SectionStatus.DRAFTED
+        title="Extra", claims=[Claim(text="X [S3].", source_ids=["S3"])], status=SectionStatus.VERIFIED
     )
     assert [s.id for s in ordered_sections(state)][-1] == "extra"
     assert compile_report(state).sections[-1].id == "extra"
@@ -60,10 +60,23 @@ def test_report_holds_only_cited_sources():
     assert set(report.sources) == {"S1", "S2"}  # S3 was found but never cited
 
 
-def test_drafted_section_without_claims_is_skipped():
+def test_verified_section_without_claims_is_skipped():
     state = _state()
-    state["sections"]["market-size"] = Section(title="Market size", status=SectionStatus.DRAFTED)
+    state["sections"]["market-size"] = Section(title="Market size", status=SectionStatus.VERIFIED)
     assert "market-size" not in [s.id for s in compile_report(state).sections]
+
+
+def test_unverified_drafted_section_is_skipped():
+    """A DRAFTED section has not been checked (e.g. verify failed and will retry)."""
+    state = _state()
+    state["sections"]["market-size"] = Section(
+        title="Market size",
+        claims=[Claim(text="Unchecked [S3].", source_ids=["S3"])],
+        status=SectionStatus.DRAFTED,
+    )
+    report = compile_report(state)
+    assert [s.id for s in report.sections] == ["overview", "policy"]
+    assert "S3" not in report.sources
 
 
 def test_citation_of_unknown_source_raises():

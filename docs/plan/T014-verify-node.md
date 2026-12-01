@@ -23,10 +23,11 @@ logged to `errors`; per-claim verdicts are kept for the eval harness.
      (`core.citations.rewrite_citations`); a claim with no supporting source is dropped.
   4. Section → `VERIFIED`; if nothing survived → back to `PLANNED` with no claims
      (writer redrafts it next run; `compile_report` skips it).
-* Kept-but-partly-unsupported claims stay (a supporting source backs part of
-  them), and are logged and counted by `groundedness()`.
+* Only claims labelled `supported` are kept; `partially_supported` and
+  `unsupported` claims are dropped and logged (see "Review on PR #20").
 * Missing verdict for a checked pair / malformed answer / provider error → section
-  stays `DRAFTED` and is retried next run; all LLM calls failing → raise. Bugs propagate.
+  stays `DRAFTED` (left out of the report) and is retried next run; all LLM sections
+  failing (malformed or provider error) → raise. Bugs propagate.
 * `version` +1 only when claims changed or were dropped; status-only otherwise.
 
 ### State
@@ -34,8 +35,8 @@ logged to `errors`; per-claim verdicts are kept for the eval harness.
 `verification: dict[section_id, SectionVerification]` (merged by ID; reset with
 `Overwrite({})` by planner/approval on replan; models added to `CHECKPOINT_TYPES`).
 `SectionVerification.claims[i]` = `ClaimVerification(text, checks=[CitationCheck(source_id,
-supported, reason)], fully_supported, unsupported_parts, kept)`.
-`groundedness(verification)` = fully supported claims / checked claims (brief §5 metric).
+supported, reason)], label, reason, unsupported_parts)`, with `kept` derived from `label`.
+`groundedness(verification)` = `supported` claims / checked claims (brief §5 metric).
 
 ## Tests
 
@@ -48,5 +49,21 @@ tests now stub verify alongside the writer.
 
 ## Possible follow-up
 
-Drop (or ask the writer to rewrite) claims that are not `fully_supported` instead of
-keeping them. Compare both in the eval harness (brief: with/without verification).
+Ask the writer to rewrite dropped claims instead of only dropping them. Compare
+with/without verification in the eval harness (brief).
+
+## Review on PR #20
+
+1. Partly supported claims are **dropped** (they would ship an uncited unsupported
+   sentence). Each claim now has `label` (`supported` / `partially_supported` /
+   `unsupported`) and a non-empty `reason`; only `supported` claims are kept.
+   `fully_supported` / `kept` fields became `label` (`kept` is a property).
+2. `compile_report` now includes only `VERIFIED` sections, so a section left
+   `DRAFTED` by a failed/malformed verify never reaches the report. A malformed
+   answer counts as a failure: if every LLM section fails, the node raises.
+3. Sections run on `langchain_core`'s `ContextThreadPoolExecutor`, so LLM calls
+   inherit the run's callbacks and appear under the verify node in LangSmith.
+4. See 1 (explicit label + reason per claim; the prompt asks for a claim-level reason,
+   with a code fallback when the model gives none).
+5. Rebased on `main` (T012 API); `tests/test_api.py` stubs `verify` with the other
+   LLM nodes.

@@ -9,39 +9,45 @@ claims". For every `DRAFTED` section the node:
    and the text of the cited sources to the LLM (`core.llm.get_llm(temperature=0)`,
    system prompt `prompts/verify.md`) in one call per section. For every
    (claim, cited source) pair the LLM says whether that source supports the claim
-   and why, plus whether the claim as a whole is fully supported.
-3. Removes unsupported citations from the claim (its `source_ids` and its inline
-   markers, via `core.citations.rewrite_citations`). A claim left with no supporting
-   source is **dropped**: no citation, no claim.
+   and why, and for every claim whether it is fully supported and why.
+3. Labels each claim (`ClaimVerification.label`, always with a non-empty `reason`):
+   `supported` (every statement backed), `partially_supported` (a cited source backs
+   part of it) or `unsupported` (nothing backs it). Only `supported` claims are kept,
+   with unsupported citations removed from `source_ids` and from the inline markers
+   (`core.citations.rewrite_citations`). Anything else is **dropped**: a partly
+   supported paragraph would otherwise ship its unsupported sentence uncited.
 4. Marks the section `VERIFIED`. If every claim was dropped, the section has nothing
    citable: it goes back to `PLANNED` with no claims, so the writer drafts it again
    on the next run, and `compile_report` leaves it out meanwhile.
 
-Every removed citation, dropped claim and partly unsupported claim is logged to
-`errors` as `[<section id>] ...`. The full verdicts are stored in
+Every removed citation and dropped claim is logged to `errors` as
+`[<section id>] ...`. The full verdicts are stored in
 `state["verification"][section_id]` (`SectionVerification`) for the eval harness
 (citation validity, groundedness) and to show the user why something was removed.
-A claim that is kept but not `fully_supported` stays in the report (its supported
-sources do back part of it); it is logged and counted by `groundedness()`.
 
 `version` is bumped when any claim was changed or dropped (report content). A
 section whose claims all pass unchanged only changes status, so it is not bumped.
 
-Failures mirror the writer: a malformed LLM answer (including a missing verdict for a
-cited source) or a provider error for one section is logged and leaves that section
-`DRAFTED`, so the next run retries it. If every LLM call fails, the first error is
-raised. Programming errors always propagate. `ConfigError` is raised before any call.
+Failures: a malformed LLM answer (including a missing verdict for a cited source)
+or a provider error for one section is logged and leaves that section `DRAFTED`,
+so the next run retries it; `compile_report` only shows `VERIFIED` sections, so an
+unchecked section never reaches the report. If every section that needed the LLM
+failed (malformed or provider error), the first error is raised. Programming errors
+always propagate. `ConfigError` is raised before any call.
+
+Sections are checked in parallel on a `ContextThreadPoolExecutor`, so the LLM calls
+inherit the run's config/callbacks and show up under the verify node in LangSmith.
 """
 
 import logging
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables.config import ContextThreadPoolExecutor
 from pydantic import BaseModel, Field, ValidationError
 
 from agents.research.prompting import escape_attr, escape_text, one_line
@@ -51,6 +57,7 @@ from agents.research.state import (
     ErrorRecord,
     ResearchState,
     SectionVerification,
+    VerdictLabel,
 )
 from core.citations import rewrite_citations, strip_citations
 from core.config import PROJECT_ROOT
@@ -66,6 +73,7 @@ _BUG_TYPES = (AttributeError, TypeError, NameError, LookupError, AssertionError,
 _CALL_FAILED = "LLM call failed"
 _MALFORMED = "LLM returned"
 _MAX_EXCERPT = 80
+_NOTHING_CHECKABLE = "no cited source exists or has readable text"
 
 
 # --- what the LLM fills in ---------------------------------------------------------
@@ -88,6 +96,7 @@ class ClaimVerdict(BaseModel):
     unsupported_parts: list[str] = Field(
         default_factory=list, description="Statements no cited passage backs, as short phrases."
     )
+    reason: str = Field(default="", description="One sentence explaining the verdict for the whole claim.")
 
 
 class VerifyJudgement(BaseModel):
@@ -175,17 +184,36 @@ def _collect(judgement: VerifyJudgement, asked: Sequence[tuple[int, Claim, list[
     return by_pair, by_claim
 
 
+def _label(
+    checks: Sequence[CitationCheck], verdict: ClaimVerdict | None
+) -> tuple[VerdictLabel, str, list[str]]:
+    """The claim's label, a non-empty reason, and its unsupported parts."""
+    supported = [c for c in checks if c.supported]
+    parts = [one_line(p) for p in (verdict.unsupported_parts if verdict else []) if p.strip()]
+    llm_reason = one_line(verdict.reason) if verdict else ""
+    if not supported:
+        checked = [f"{c.source_id}: {c.reason}" for c in checks if c.reason]
+        return "unsupported", llm_reason or "; ".join(checked) or _NOTHING_CHECKABLE, parts
+    if verdict is not None and verdict.fully_supported and not parts:
+        backed = ", ".join(c.source_id for c in supported)
+        return "supported", llm_reason or f"every statement is backed by {backed}", []
+    detail = "; ".join(parts) if parts else "not every statement is backed by a cited source"
+    return "partially_supported", llm_reason or f"unsupported: {detail}", parts
+
+
 def verify_section(
     llm: BaseChatModel | None,
     topic: str,
     section: Section,
     sources: Mapping[str, Source],
-) -> tuple[Section | None, SectionVerification | None, list[ErrorRecord]]:
-    """Verify one drafted section.
+) -> tuple[Section, SectionVerification, list[ErrorRecord]]:
+    """Verify one drafted section: the updated section, its verdicts and log entries.
 
-    Returns the updated section and its verdicts (both None to leave the section
-    `DRAFTED` after a malformed answer), plus the log entries. `llm` may be None
-    only if no claim cites a checkable source. Provider errors propagate.
+    `llm` may be None only if no claim cites a checkable source.
+
+    Raises:
+        VerifyError: The LLM answer was malformed or missed a verdict.
+        Provider errors propagate.
     """
     errors: list[ErrorRecord] = []
 
@@ -206,11 +234,7 @@ def verify_section(
             raise ValueError("an LLM is needed to verify claims with checkable sources")
         cited = dict.fromkeys(sid for _, _, ids in asked for sid in ids)
         prompt = build_prompt(topic, section, asked, [sources[sid] for sid in cited])
-        try:
-            by_pair, by_claim = _collect(_judge(llm, prompt), asked)
-        except VerifyError as exc:
-            log(str(exc))
-            return None, None, errors
+        by_pair, by_claim = _collect(_judge(llm, prompt), asked)
 
     kept_claims: list[Claim] = []
     results: list[ClaimVerification] = []
@@ -228,32 +252,21 @@ def verify_section(
                 v = by_pair[(n, sid)]
                 checks.append(CitationCheck(source_id=sid, supported=v.supported, reason=one_line(v.reason)))
 
-        supported = [c.source_id for c in checks if c.supported]
-        claim_verdict = by_claim.get(n)
-        fully = bool(supported) and claim_verdict is not None and claim_verdict.fully_supported
-        parts = [one_line(p) for p in (claim_verdict.unsupported_parts if claim_verdict else []) if p.strip()]
-        results.append(
-            ClaimVerification(
-                text=claim.text,
-                checks=checks,
-                fully_supported=fully,
-                unsupported_parts=[] if fully else parts,
-                kept=bool(supported),
-            )
+        label, reason, parts = _label(checks, by_claim.get(n))
+        verdict = ClaimVerification(
+            text=claim.text, label=label, reason=reason, checks=checks, unsupported_parts=parts
         )
+        results.append(verdict)
 
         for check in checks:
             if not check.supported:
                 log(f"claim {n}: removed citation {check.source_id} ({check.reason})")
-        if not supported:
-            log(f'claim {n} dropped: no cited source supports it: "{_excerpt(claim.text)}"')
+        if not verdict.kept:
+            log(f'claim {n} dropped ({label}: {reason}): "{_excerpt(claim.text)}"')
             continue
-        if not fully:
-            detail = "; ".join(parts) if parts else "not every statement is backed"
-            log(f"claim {n} partly unsupported: {detail}")
-        keep = set(supported)
+        keep = set(verdict.supported_ids)
         text = rewrite_citations(claim.text, lambda ids: [i for i in ids if i in keep], claim.source_ids)
-        kept_claims.append(Claim(text=text or claim.text, source_ids=supported))
+        kept_claims.append(Claim(text=text or claim.text, source_ids=verdict.supported_ids))
 
     verification = SectionVerification(claims=results)
     if not kept_claims:
@@ -270,9 +283,9 @@ def verify_section(
 
 
 def groundedness(verification: Mapping[str, SectionVerification]) -> float | None:
-    """Share of checked claims that were fully supported (None if nothing was checked)."""
+    """Share of checked claims labelled `supported` (None if nothing was checked)."""
     claims = [c for v in verification.values() for c in v.claims]
-    return sum(c.fully_supported for c in claims) / len(claims) if claims else None
+    return sum(c.label == "supported" for c in claims) / len(claims) if claims else None
 
 
 def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX_WORKERS):
@@ -303,16 +316,19 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
                 return verify_section(model, state["topic"], section, sources)
             except _BUG_TYPES:
                 raise  # a bug in our code, not a failed LLM call
+            except VerifyError as exc:
+                return exc
             except Exception as exc:  # provider error for this section only; see below
                 logger.warning("Verify LLM call failed for %s", section.id, exc_info=True)
                 return exc
 
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
+        # ContextThreadPoolExecutor copies the run's context into each worker, so the
+        # LLM calls are traced as children of this node (a plain pool loses them).
+        with ContextThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
             results = list(pool.map(run, jobs))
 
         failures = [r for r in results if isinstance(r, Exception)]
-        llm_jobs = sum(needs_llm(s) for s in jobs)
-        if failures and len(failures) == llm_jobs:
+        if failures and len(failures) == sum(needs_llm(s) for s in jobs):
             raise failures[0]  # nothing could be checked: fail loudly
 
         errors: list[ErrorRecord] = []
@@ -320,6 +336,10 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
         verification: dict[str, SectionVerification] = {}
         changed = False
         for section, result in zip(jobs, results, strict=True):
+            if isinstance(result, VerifyError):
+                message = f"[{section.id}] {result}; section left drafted"
+                errors.append(ErrorRecord(node=NODE_NAME, message=message))
+                continue
             if isinstance(result, Exception):
                 message = (
                     f"[{section.id}] {_CALL_FAILED} ({type(result).__name__}: {result});"
@@ -329,8 +349,6 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
                 continue
             updated, verdicts, section_errors = result
             errors.extend(section_errors)
-            if updated is None:
-                continue
             sections[section.id] = updated
             verification[section.id] = verdicts
             changed = changed or updated.claims != section.claims

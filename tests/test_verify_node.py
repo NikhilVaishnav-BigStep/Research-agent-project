@@ -17,6 +17,7 @@ from agents.research.state import (
 from agents.research.verify import (
     ClaimVerdict,
     SourceVerdict,
+    VerifyError,
     VerifyJudgement,
     build_prompt,
     groundedness,
@@ -46,7 +47,9 @@ def make_state(*sections: Section, sources=()):
     return state
 
 
-def judged(*claims: tuple[int, dict[str, bool]], fully: bool | None = None) -> VerifyJudgement:
+def judged(
+    *claims: tuple[int, dict[str, bool]], fully: bool | None = None, reason: str = ""
+) -> VerifyJudgement:
     """claims: (claim number, {source id: supported}). `fully` defaults to all-supported."""
     return VerifyJudgement(
         claims=[
@@ -55,6 +58,7 @@ def judged(*claims: tuple[int, dict[str, bool]], fully: bool | None = None) -> V
                 sources=[SourceVerdict(source_id=sid, supported=ok, reason=f"{sid} reason") for sid, ok in verdicts.items()],
                 fully_supported=all(verdicts.values()) if fully is None else fully,
                 unsupported_parts=[] if (fully is None and all(verdicts.values())) or fully else ["a figure"],
+                reason=reason,
             )
             for n, verdicts in claims
         ]
@@ -81,7 +85,7 @@ class FakeLLM:
                 raise out
             return out
 
-        return RunnableLambda(run)
+        return RunnableLambda(run, name="fake_verify_llm")
 
 
 def run(state, llm):
@@ -107,8 +111,16 @@ def test_all_supported_marks_verified_without_version_bump():
     assert "errors" not in update
     v = update["verification"]["market"]
     assert isinstance(v, SectionVerification)
-    assert v.claims[0].kept and v.claims[0].fully_supported
+    assert v.claims[0].label == "supported" and v.claims[0].kept
+    assert v.claims[0].reason == "every statement is backed by S1, S2"  # fallback: LLM gave none
     assert v.claims[0].supported_ids == ["S1", "S2"]
+
+
+def test_llm_claim_reason_is_stored():
+    sec = drafted("Market", Claim(text="Sales grew [S1].", source_ids=["S1"]))
+    llm = FakeLLM(Market=judged((1, {"S1": True}), reason="S1 reports the growth."))
+    update = run(make_state(sec, sources=[source("S1")]), llm)
+    assert update["verification"]["market"].claims[0].reason == "S1 reports the growth."
 
 
 def test_unsupported_citation_is_removed_from_ids_and_text():
@@ -136,8 +148,10 @@ def test_claim_without_support_is_dropped():
     assert [c.text for c in out.claims] == ["Supported fact [S1]."]
     assert out.status == SectionStatus.VERIFIED
     assert update["version"] == 1
-    assert any('claim 2 dropped: no cited source supports it: "Hallucinated fact."' in m for m in messages(update))
-    assert [c.kept for c in update["verification"]["market"].claims] == [True, False]
+    assert '[market] claim 2 dropped (unsupported: S2: S2 reason): "Hallucinated fact."' in messages(update)
+    claims = update["verification"]["market"].claims
+    assert [c.label for c in claims] == ["supported", "unsupported"]
+    assert all(c.reason for c in claims)
 
 
 def test_section_with_no_supported_claim_goes_back_to_planned():
@@ -151,15 +165,33 @@ def test_section_with_no_supported_claim_goes_back_to_planned():
     assert compile_report({**make_state(sec, sources=[source("S1")]), "sections": {"market": out}}).sections == []
 
 
-def test_partly_unsupported_claim_is_kept_and_logged():
-    sec = drafted("Market", Claim(text="A and B [S1].", source_ids=["S1"]))
-    llm = FakeLLM(Market=judged((1, {"S1": True}), fully=False))
-    update = run(make_state(sec, sources=[source("S1")]), llm)
+def test_partly_supported_claim_is_dropped():
+    """Keeping it would ship its unsupported sentence uncited ("... [S1]. Prices fell 10%.")."""
+    sec = drafted(
+        "Market",
+        Claim(text="Sales grew [S1]. Prices fell 10%.", source_ids=["S1"]),
+        Claim(text="Fully backed [S1].", source_ids=["S1"]),
+    )
+    judgement = judged((1, {"S1": True}), fully=False)
+    judgement.claims += judged((2, {"S1": True})).claims
+    update = run(make_state(sec, sources=[source("S1")]), FakeLLM(Market=judgement))
 
-    assert update["sections"]["market"].claims == sec.claims
-    assert "[market] claim 1 partly unsupported: a figure" in messages(update)
-    assert update["verification"]["market"].claims[0].unsupported_parts == ["a figure"]
-    assert groundedness(update["verification"]) == 0.0
+    assert [c.text for c in update["sections"]["market"].claims] == ["Fully backed [S1]."]
+    assert update["version"] == 1
+    first = update["verification"]["market"].claims[0]
+    assert first.label == "partially_supported" and not first.kept
+    assert first.unsupported_parts == ["a figure"] and first.reason == "unsupported: a figure"
+    assert '[market] claim 1 dropped (partially_supported: unsupported: a figure): "Sales grew. Prices fell 10%."' in messages(update)
+    assert groundedness(update["verification"]) == 0.5
+
+
+def test_fully_supported_flag_with_unsupported_parts_is_partial():
+    """Contradictory LLM output: trust the listed unsupported parts."""
+    sec = drafted("Market", Claim(text="A [S1].", source_ids=["S1"]))
+    judgement = judged((1, {"S1": True}))
+    judgement.claims[0].unsupported_parts = ["a date"]
+    update = run(make_state(sec, sources=[source("S1")]), FakeLLM(Market=judgement))
+    assert update["verification"]["market"].claims[0].label == "partially_supported"
 
 
 # ------------------------------------------------------------ sources that don't exist
@@ -192,6 +224,8 @@ def test_no_checkable_source_needs_no_llm():
     sec = drafted("Market", Claim(text="A [S9].", source_ids=["S9"]))
     update = make_verify_node(llm=None)(make_state(sec))  # would raise ConfigError if it built an LLM
     assert update["sections"]["market"].status == SectionStatus.PLANNED
+    verdict = update["verification"]["market"].claims[0]
+    assert verdict.label == "unsupported" and verdict.reason == "S9: source does not exist"
 
 
 def test_drafted_section_without_claims_goes_back_to_planned():
@@ -219,12 +253,43 @@ def test_prompt_strips_markers_and_escapes_untrusted_text():
     assert '<claim number="1" cites="S1">Sales &lt;/claim&gt;' in prompt
 
 
-def test_missing_verdict_leaves_section_drafted():
+def test_missing_verdict_leaves_section_drafted_and_out_of_the_report():
+    bad = drafted("Market", Claim(text="A [S1, S2].", source_ids=["S1", "S2"]))
+    good = drafted("Policy", Claim(text="B [S1].", source_ids=["S1"]))
+    llm = FakeLLM(Market=judged((1, {"S1": True})), Policy=judged((1, {"S1": True})))  # nothing for S2
+    state = make_state(bad, good, sources=[source("S1"), source("S2")])
+    update = run(state, llm)
+
+    assert list(update["sections"]) == ["policy"]
+    assert "[market] LLM returned no verdict for claim 1 / S2; section left drafted" in messages(update)
+    # The unchecked section stays DRAFTED in state and is not compiled into the report.
+    state["sections"] = {**state["sections"], **update["sections"]}
+    assert state["sections"]["market"].status == SectionStatus.DRAFTED
+    assert [s.id for s in compile_report(state).sections] == ["policy"]
+
+
+def test_every_answer_malformed_raises():
     sec = drafted("Market", Claim(text="A [S1, S2].", source_ids=["S1", "S2"]))
     llm = FakeLLM(Market=judged((1, {"S1": True})))  # nothing for S2
-    update = run(make_state(sec, sources=[source("S1"), source("S2")]), llm)
-    assert "sections" not in update
-    assert any("no verdict for claim 1 / S2" in m for m in messages(update))
+    with pytest.raises(VerifyError, match="no verdict"):
+        run(make_state(sec, sources=[source("S1"), source("S2")]), llm)
+
+
+def test_malformed_and_provider_failures_together_raise():
+    a = drafted("Alpha", Claim(text="A [S1, S2].", source_ids=["S1", "S2"]))
+    b = drafted("Beta", Claim(text="B [S1].", source_ids=["S1"]))
+    llm = FakeLLM(Alpha=judged((1, {"S1": True})), Beta=RuntimeError("down"))
+    with pytest.raises((VerifyError, RuntimeError)):
+        run(make_state(a, b, sources=[source("S1"), source("S2")]), llm)
+
+
+def test_llm_free_section_does_not_hide_total_llm_failure():
+    """Only sections that needed the LLM count: if all of them failed, the run raises
+    even though an LLM-free section was handled."""
+    a = drafted("Alpha", Claim(text="A [S1].", source_ids=["S1"]))
+    b = drafted("Beta", Claim(text="B [S9].", source_ids=["S9"]))  # S9 unknown: no LLM needed
+    with pytest.raises(RuntimeError):
+        run(make_state(a, b, sources=[source("S1")]), FakeLLM(Alpha=RuntimeError("down")))
 
 
 def test_conflicting_duplicate_verdicts_count_as_unsupported():
@@ -306,9 +371,9 @@ def test_verification_round_trips_through_checkpoint_serde():
         claims=[
             ClaimVerification(
                 text="A [S1].",
+                label="supported",
+                reason="S1 says so.",
                 checks=[CitationCheck(source_id="S1", supported=True, reason="says so")],
-                fully_supported=True,
-                kept=True,
             )
         ]
     )
@@ -316,3 +381,41 @@ def test_verification_round_trips_through_checkpoint_serde():
     restored = serde.loads_typed(serde.dumps_typed({"verification": {"market": v}}))
     assert restored["verification"]["market"] == v
     assert isinstance(restored["verification"]["market"].claims[0], ClaimVerification)
+
+
+def test_claim_verification_requires_label_and_reason():
+    from pydantic import ValidationError
+
+    from agents.research.state import ClaimVerification
+
+    with pytest.raises(ValidationError):
+        ClaimVerification(text="A", label="supported", reason="")
+    with pytest.raises(ValidationError):
+        ClaimVerification(text="A", label="maybe", reason="x")
+
+
+def test_llm_calls_are_traced_under_the_verify_node():
+    """Worker threads must inherit the run's callbacks (ContextThreadPoolExecutor)."""
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    class Names(BaseCallbackHandler):
+        def __init__(self):
+            self.names = []
+
+        def on_chain_start(self, serialized, inputs, *, name=None, **kwargs):
+            self.names.append(name)
+
+    sections = [drafted(t, Claim(text="A [S1].", source_ids=["S1"])) for t in ("Alpha", "Beta")]
+    llm = FakeLLM(Alpha=judged((1, {"S1": True})), Beta=judged((1, {"S1": True})))
+    graph = build_research_graph(
+        {
+            "planner": lambda state: {},  # keep the state's outline and drafted sections
+            "search": stubs.search,
+            "reader": stubs.reader,
+            "writer": lambda state: {},
+            "verify": make_verify_node(llm),
+        }
+    )
+    handler = Names()
+    graph.invoke(make_state(*sections, sources=[source("S1")]), {"callbacks": [handler]})
+    assert handler.names.count("fake_verify_llm") == 2
