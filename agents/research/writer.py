@@ -68,6 +68,9 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables.config import ContextThreadPoolExecutor
 from pydantic import BaseModel, Field, ValidationError
 
+from agents.research.prompting import escape_attr as _esc_attr
+from agents.research.prompting import escape_text as _esc
+from agents.research.prompting import one_line as _one_line
 from agents.research.state import ErrorRecord, ResearchState
 from core.citations import rewrite_citations
 from core.config import PROJECT_ROOT
@@ -144,22 +147,6 @@ def decode_entities(text: str) -> tuple[str, bool]:
             return text, True
         text = decoded
     return text, _ENTITY.sub(_decode_entity, text) == text
-
-
-def _one_line(text: str) -> str:
-    """Collapse whitespace so a field can't start a new `title:`-style line in the prompt."""
-    return " ".join(text.split())
-
-
-def _esc(text: str) -> str:
-    """Escape untrusted text so it can't open or close a prompt tag. Only `<` and `>`:
-    escaping `&` or `'` would show the model entities (`&amp;`) it might copy."""
-    return text.replace("<", "&lt;").replace(">", "&gt;")
-
-
-def _esc_attr(text: str) -> str:
-    """Like `_esc`, plus `"` so the text can't end a quoted attribute."""
-    return _esc(text).replace('"', "&quot;")
 
 
 def build_prompt(

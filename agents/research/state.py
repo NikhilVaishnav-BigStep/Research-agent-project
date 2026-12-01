@@ -16,6 +16,10 @@ Design:
   Merged by ID like `sections`, so one section can be re-searched on its own. An
   entry with fewer than MIN_SOURCES_PER_SECTION sources is incomplete and is
   searched again on the next run.
+* `verification` maps a section ID to what the verify node (T014) found for each of
+  its claims: per cited source, supported or not and why. Merged by ID; kept for
+  the eval harness (citation validity, groundedness) and for showing the user why
+  a claim or citation was removed.
 * `feedback` and `errors` are append-only logs: nodes return only new entries.
 * `version` counts report content changes (section text, claims, sources). It uses
   the `add_version` reducer: a node returns the *increment* (normally `1`), never
@@ -30,8 +34,8 @@ holds; LangGraph warns about (and will soon block) loading unlisted types.
 When `sections` is replaced vs merged:
 
 * **Planning replaces.** The planner produces a whole new outline, so it returns
-  `sections=Overwrite(outline.to_sections())` (and `section_sources=Overwrite({})`
-  so search results of dropped sections go too). Otherwise sections from an older
+  `sections=Overwrite(outline.to_sections())` (and `section_sources=Overwrite({})`,
+  `verification=Overwrite({})` so results of dropped sections go too). Otherwise sections from an older
   plan would survive a replan. It runs at the start of a run (and when the user
   edits the outline before approving it), before any section has content, so
   nothing is wiped. Replanning a report that already has written sections is a
@@ -41,7 +45,7 @@ When `sections` is replaced vs merged:
   stay untouched. They must never return `Overwrite`.
 """
 
-from typing import Annotated, TypeVar
+from typing import Annotated, Literal, TypeVar
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -104,6 +108,46 @@ class SectionSources(_Model):
     source_ids: list[str] = Field(default_factory=list, description="Keys of `ResearchState.sources`.")
 
 
+class CitationCheck(_Model):
+    """Whether one cited source supports a claim."""
+
+    source_id: str = Field(min_length=1)
+    supported: bool
+    reason: str = ""
+
+
+VerdictLabel = Literal["supported", "partially_supported", "unsupported"]
+
+
+class ClaimVerification(_Model):
+    """Verify's verdict on one drafted claim.
+
+    `label`: `supported` = every statement is backed by a cited source (the claim is
+    kept); `partially_supported` = some cited source backs part of it, but not all of
+    it; `unsupported` = no cited source backs it. Only `supported` claims are kept.
+    """
+
+    text: str = Field(description="The claim as drafted, before unsupported citations were removed.")
+    label: VerdictLabel
+    reason: str = Field(min_length=1, description="Why the claim got its label.")
+    checks: list[CitationCheck] = Field(default_factory=list, description="One per cited source.")
+    unsupported_parts: list[str] = Field(default_factory=list)
+
+    @property
+    def kept(self) -> bool:
+        return self.label == "supported"
+
+    @property
+    def supported_ids(self) -> list[str]:
+        return [c.source_id for c in self.checks if c.supported]
+
+
+class SectionVerification(_Model):
+    """Verify's verdicts for every claim of one section, in claim order."""
+
+    claims: list[ClaimVerification] = Field(default_factory=list)
+
+
 class Feedback(_Model):
     """A user change request. `section_id=None` means it applies to the whole report."""
 
@@ -147,6 +191,7 @@ class ResearchState(TypedDict):
     sections: Annotated[dict[str, Section], merge_by_id]
     sources: Annotated[dict[str, Source], merge_by_id]
     section_sources: Annotated[dict[str, SectionSources], merge_by_id]
+    verification: Annotated[dict[str, SectionVerification], merge_by_id]
     feedback: Annotated[list[Feedback], append_items]
     version: Annotated[int, add_version]
     errors: Annotated[list[ErrorRecord], append_items]
@@ -159,11 +204,14 @@ CHECKPOINT_TYPES: tuple[tuple[str, str], ...] = (
     ("core.models", "Section"),
     ("core.models", "SectionStatus"),
     ("core.models", "Source"),
+    (__name__, "CitationCheck"),
+    (__name__, "ClaimVerification"),
     (__name__, "ErrorRecord"),
     (__name__, "Feedback"),
     (__name__, "Outline"),
     (__name__, "OutlineSection"),
     (__name__, "SectionSources"),
+    (__name__, "SectionVerification"),
 )
 
 
@@ -184,6 +232,7 @@ def new_research_state(topic: str) -> ResearchState:
         sections={},
         sources={},
         section_sources={},
+        verification={},
         feedback=[],
         version=0,
         errors=[],

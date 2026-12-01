@@ -21,7 +21,12 @@ from core.models import Claim, Section, SectionStatus, Source
 
 
 # The real planner and writer call an LLM, and search the web.
-NO_LLM = {"planner": stubs.planner, "search": stubs.search, "writer": stubs.writer}
+NO_LLM = {
+    "planner": stubs.planner,
+    "search": stubs.search,
+    "writer": stubs.writer,
+    "verify": stubs.verify,  # the real verify needs an LLM for claims stubs.writer never writes
+}
 
 
 def two_section_planner(state):

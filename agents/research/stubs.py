@@ -1,7 +1,8 @@
 """Placeholder nodes so the research graph runs end to end before the real ones exist.
 
-Each stub is replaced by its ticket: planner (T007), search (T008), reader (T009),
-writer (T010), verify (T014). They make no LLM or network calls.
+Every stub has been replaced in the default graph by its ticket: planner (T007),
+search (T008), reader (T009), writer (T010), verify (T014). Tests pass them as node
+overrides to run the graph without an LLM or network; they make no such calls.
 
 They follow the state contract in agents/research/state.py: the planner replaces
 `sections` (Overwrite), every other node returns only the sections it changed,
@@ -26,6 +27,7 @@ def planner(state: ResearchState) -> dict[str, Any]:
         "outline": outline,
         "sections": Overwrite(outline.to_sections()),
         "section_sources": Overwrite({}),
+        "verification": Overwrite({}),
     }
 
 

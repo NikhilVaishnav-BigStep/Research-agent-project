@@ -8,8 +8,10 @@
 * **Order:** sections follow the approved outline. Sections in state that are not in
   the outline (should not happen; the planner replaces `sections` with the outline)
   follow in state order, so nothing written is silently lost.
-* **Only written sections:** a `PLANNED` section (or one without claims) is unwritten
-  (see agents/research/writer.py) and is left out, never shown as an empty section.
+* **Only verified sections:** a section reaches the report only once verify (T014)
+  has checked its claims (`VERIFIED`, with claims). `PLANNED` sections are unwritten
+  and `DRAFTED` ones are unchecked (e.g. verify failed and will retry), so both are
+  left out, never shown as empty or unchecked text.
 * **Only cited sources:** the report holds exactly the sources its claims cite.
   A claim citing an ID missing from `state["sources"]` makes `Report` raise
   `ValueError`: that is a bug upstream, and a report must never show a citation it
@@ -34,9 +36,9 @@ def ordered_sections(state: ResearchState) -> list[Section]:
 
 
 def compile_report(state: ResearchState) -> Report:
-    """The report as written so far: written sections in outline order, cited sources only."""
+    """The report so far: verified sections in outline order, cited sources only."""
     written = [
-        s for s in ordered_sections(state) if s.status != SectionStatus.PLANNED and s.claims
+        s for s in ordered_sections(state) if s.status == SectionStatus.VERIFIED and s.claims
     ]
     sources = state.get("sources") or {}
     cited = dict.fromkeys(sid for s in written for sid in s.source_ids)
