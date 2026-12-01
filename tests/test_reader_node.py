@@ -6,8 +6,8 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Overwrite
 
-from agents.research import stubs
 from agents.research import reader as reader_module
+from agents.research import stubs
 from agents.research.graph import DEFAULT_NODES, build_research_graph
 from agents.research.reader import MAX_CONTENT_CHARS, make_reader_node, sources_to_read, trim
 from agents.research.search import make_search_node
