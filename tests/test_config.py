@@ -62,3 +62,18 @@ def test_env_file_is_git_ignored():
         ["git", "check-ignore", "-q", str(config.PROJECT_ROOT / ".env")], cwd=config.PROJECT_ROOT
     )
     assert result.returncode == 0, ".env must be git-ignored"
+
+
+def test_retry_settings_defaults_and_env(monkeypatch):
+    assert (Settings().llm_max_retries, Settings().search_max_retries) == (5, 2)
+    monkeypatch.setenv("LLM_MAX_RETRIES", "0")
+    monkeypatch.setenv("SEARCH_MAX_RETRIES", "4")
+    assert (Settings().llm_max_retries, Settings().search_max_retries) == (0, 4)
+
+
+@pytest.mark.parametrize("name", ["LLM_MAX_RETRIES", "SEARCH_MAX_RETRIES"])
+@pytest.mark.parametrize("value", ["-1", "11", "many"])
+def test_retry_settings_are_bounded(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError):
+        Settings()

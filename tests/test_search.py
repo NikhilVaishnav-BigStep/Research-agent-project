@@ -18,6 +18,7 @@ from tools.search import (
     FallbackSearch,
     SearchError,
     SearchProviderError,
+    SearchRateLimitError,
     SearchResult,
     TavilySearch,
     get_search_provider,
@@ -84,6 +85,14 @@ def fake_clients(monkeypatch):
     monkeypatch.setattr(ddgs, "DDGS", FakeDDGS)
 
 
+@pytest.fixture(autouse=True)
+def backoff_sleeps(monkeypatch):
+    """Rate-limit backoff never really waits here; the waits are recorded instead."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(search_mod, "_sleep", sleeps.append)
+    return sleeps
+
+
 @pytest.fixture
 def settings():
     return Settings(tavily_api_key="tvly-test-key", search_timeout=7)
@@ -140,8 +149,16 @@ def test_tavily_limits_to_k_and_caps_max_results():
 
 
 def test_tavily_errors_become_provider_errors():
-    FakeTavilyClient.error = tavily.UsageLimitExceededError("limit")
+    FakeTavilyClient.error = tavily.InvalidAPIKeyError("bad key")
     with pytest.raises(SearchProviderError) as info:
+        TavilySearch(api_key="k").search("q")
+    assert not isinstance(info.value, SearchRateLimitError)
+    assert isinstance(info.value.__cause__, tavily.InvalidAPIKeyError)
+
+
+def test_tavily_429_becomes_rate_limit_error():
+    FakeTavilyClient.error = tavily.UsageLimitExceededError("limit")  # Tavily's HTTP 429
+    with pytest.raises(SearchRateLimitError) as info:
         TavilySearch(api_key="k").search("q")
     assert isinstance(info.value.__cause__, tavily.UsageLimitExceededError)
 
@@ -185,11 +202,19 @@ def test_ddgs_no_results_exception_means_empty_list():
     assert DuckDuckGoSearch().search("zzqx nothing matches") == []
 
 
-def test_ddgs_other_errors_become_provider_errors():
+def test_ddgs_rate_limit_becomes_rate_limit_error():
     FakeDDGS.error = RatelimitException("202 Ratelimit")
-    with pytest.raises(SearchProviderError, match="Ratelimit") as info:
+    with pytest.raises(SearchRateLimitError, match="Ratelimit") as info:
         DuckDuckGoSearch().search("q")
     assert isinstance(info.value.__cause__, RatelimitException)
+
+
+def test_ddgs_other_errors_become_provider_errors():
+    FakeDDGS.error = DDGSException("https://html.duckduckgo.com 403 Forbidden")
+    with pytest.raises(SearchProviderError, match="403") as info:
+        DuckDuckGoSearch().search("q")
+    assert not isinstance(info.value, SearchRateLimitError)
+    assert isinstance(info.value.__cause__, DDGSException)
 
 
 def test_ddgs_skips_non_dict_hits():
@@ -283,6 +308,122 @@ def test_fallback_needs_a_provider():
         FallbackSearch([])
 
 
+# --- Rate-limit backoff (T022) ---------------------------------------------------
+
+
+class FlakyProvider(StubProvider):
+    """Raises `errors` in turn (one per call), then returns its results."""
+
+    def __init__(self, name, errors, results):
+        super().__init__(name, results=results)
+        self.errors = list(errors)
+
+    def search(self, query, k=5):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return self.results[:k]
+
+
+def test_rate_limited_provider_is_retried_with_growing_waits():
+    sleeps = []
+    limited = FlakyProvider("a", [SearchRateLimitError("429")] * 3, [result(1)])
+    other = StubProvider("b", results=[result(2)])
+    chain = FallbackSearch([limited, other], max_retries=3, backoff_base=1, backoff_cap=8, sleep=sleeps.append)
+    assert chain.search("q") == [result(1)]  # the same provider answered in the end
+    assert (limited.calls, other.calls) == (4, 0)
+    # Exponential: retry n waits within [d/2, d], d = 1, 2, 4.
+    assert [d / 2 <= s <= d for s, d in zip(sleeps, [1, 2, 4])] == [True, True, True]
+
+
+def test_backoff_wait_is_capped():
+    sleeps = []
+    limited = FlakyProvider("a", [SearchRateLimitError("429")] * 5, [result(1)])
+    FallbackSearch([limited], max_retries=5, backoff_base=1, backoff_cap=3, sleep=sleeps.append).search("q")
+    assert len(sleeps) == 5 and max(sleeps) <= 3
+
+
+def test_exhausted_retries_fall_back_to_next_provider(caplog):
+    sleeps = []
+    limited = StubProvider("a", error=SearchRateLimitError("429"))
+    other = StubProvider("b", results=[result(2)])
+    chain = FallbackSearch([limited, other], max_retries=2, sleep=sleeps.append)
+    with caplog.at_level(logging.WARNING):
+        assert chain.search("q") == [result(2)]
+    assert (limited.calls, other.calls, len(sleeps)) == (3, 1, 2)
+    assert "retry 1/2" in caplog.text and "retry 2/2" in caplog.text
+
+
+def test_retry_after_over_the_cap_falls_back_at_once(caplog):
+    # Tavily and ddgs don't send Retry-After today; a provider that does and asks for
+    # longer than the cap is not retried (an 8 s wait would only earn another 429).
+    from types import SimpleNamespace
+
+    cause = RuntimeError("HTTP 429")
+    cause.response = SimpleNamespace(headers={"retry-after": "30"})  # what the provider's SDK error carries
+    error = SearchRateLimitError("429")
+    error.__cause__ = cause
+    limited = StubProvider("a", error=error)
+    other = StubProvider("b", results=[result(2)])
+    chain = FallbackSearch([limited, other], max_retries=2, backoff_cap=8, sleep=pytest.fail)
+    with caplog.at_level(logging.WARNING):
+        assert chain.search("q") == [result(2)]
+    assert (limited.calls, other.calls) == (1, 1)
+    assert "Retry-After 30s is over the 8s cap" in caplog.text
+
+
+def test_all_providers_rate_limited_raise_search_error():
+    chain = FallbackSearch(
+        [StubProvider("a", error=SearchRateLimitError("429")), StubProvider("b", error=SearchRateLimitError("429"))],
+        max_retries=1,
+        sleep=lambda s: None,
+    )
+    with pytest.raises(SearchError, match="a: SearchRateLimitError: 429; b: SearchRateLimitError: 429"):
+        chain.search("q")
+
+
+@pytest.mark.parametrize("error", [SearchProviderError("bad key"), ConnectionError("down")])
+def test_other_failures_are_not_retried(error):
+    sleeps = []
+    failing = StubProvider("a", error=error)
+    chain = FallbackSearch([failing, StubProvider("b", results=[result(2)])], max_retries=3, sleep=sleeps.append)
+    assert chain.search("q") == [result(2)]
+    assert (failing.calls, sleeps) == (1, [])
+
+
+def test_each_retry_gets_its_own_deadline():
+    # Two slow calls, each just under the per-call timeout, then success: no TimeoutError.
+    class SlowThenLimited(StubProvider):
+        def search(self, query, k=5):
+            self.calls += 1
+            time.sleep(0.15)
+            if self.calls < 3:
+                raise SearchRateLimitError("429")
+            return [result(1)]
+
+    provider = SlowThenLimited("a")
+    chain = FallbackSearch([provider], timeout=0.5, max_retries=2, sleep=lambda s: None)
+    assert chain.search("q") == [result(1)] and provider.calls == 3
+
+
+def test_negative_max_retries_rejected():
+    with pytest.raises(ValueError, match="max_retries"):
+        FallbackSearch([StubProvider("a")], max_retries=-1)
+
+
+def test_chain_uses_search_max_retries_setting(settings):
+    assert get_search_provider(settings).max_retries == 2  # default
+    assert get_search_provider(settings.model_copy(update={"search_max_retries": 0})).max_retries == 0
+
+
+def test_default_chain_backs_off_on_tavily_429(settings, backoff_sleeps):
+    FakeTavilyClient.error = tavily.UsageLimitExceededError("Rate limit exceeded")
+    results = search("q", k=2, settings=settings)
+    assert [r.provider for r in results] == ["ddgs", "ddgs"]  # retries used up, then fallback
+    assert len(FakeTavilyClient.calls) == 3 and len(backoff_sleeps) == 2
+    assert 0.5 <= backoff_sleeps[0] <= 1 <= backoff_sleeps[1] <= 2  # ~1s, then ~2s
+
+
 # --- Done-when: simulated Tavily failure falls back to ddgs ---------------------
 
 
@@ -300,7 +441,9 @@ def test_fallback_needs_a_provider():
 def test_simulated_tavily_failure_falls_back_to_ddgs(settings, error):
     FakeTavilyClient.error = error
     results = search("electric two-wheelers India", k=5, settings=settings)
-    assert len(FakeTavilyClient.calls) == 1  # Tavily was tried first
+    # Tavily was tried first; a rate limit is retried SEARCH_MAX_RETRIES (2) times first.
+    rate_limited = isinstance(error, tavily.UsageLimitExceededError)
+    assert len(FakeTavilyClient.calls) == (3 if rate_limited else 1)
     assert [r.provider for r in results] == ["ddgs", "ddgs"]
     assert [r.title for r in results] == ["DDG one", "DDG two"]
 
