@@ -1,7 +1,9 @@
 """POST /research/{id}/feedback (T020): apply a change request, return the updated report.
 
 Offline, on T018's fakes (tests/test_feedback.py): a scripted router LLM, fake web
-search/pages and a writer that can be switched off. Runs go through the API: start,
+search/pages and a writer that can be switched off. That writer drafts sections from
+scratch, so the requests here are `replace_sources`, the change type that redoes a
+section (since T019, add/expand append to a verified section instead). Runs go through the API: start,
 approve the outline, then send feedback on the completed report.
 """
 
@@ -53,7 +55,7 @@ class Setup:
     def get(self, thread_id):
         return self.client.get(f"/research/{thread_id}").json()
 
-    def feedback(self, thread_id, instruction="Make section 2 more detailed", **extra):
+    def feedback(self, thread_id, instruction="Replace the weak sources in section 2", **extra):
         return self.client.post(f"/research/{thread_id}/feedback", json={"instruction": instruction, **extra})
 
 
@@ -65,7 +67,7 @@ def section_claims(run) -> dict[str, list[str]]:
 
 
 def test_feedback_updates_only_the_target_section_and_returns_the_report():
-    api = Setup(classified("expand_section", 2))
+    api = Setup(classified("replace_sources", 2))
     thread_id = api.finished()
     before = api.get(thread_id)
 
@@ -76,7 +78,7 @@ def test_feedback_updates_only_the_target_section_and_returns_the_report():
     change = body["change"]
     assert (change["status"], change["change_type"], change["section_ids"], change["updated"]) == (
         "applied",
-        "expand_section",
+        "replace_sources",
         ["market"],
         ["market"],
     )
@@ -90,10 +92,10 @@ def test_feedback_updates_only_the_target_section_and_returns_the_report():
 
 
 def test_section_id_fixes_the_target():
-    api = Setup(classified("expand_section"))  # the router names no section
+    api = Setup(classified("replace_sources"))  # the router names no section
     thread_id = api.finished()
 
-    change = api.feedback(thread_id, "Add more detail here", section_id="policy").json()["change"]
+    change = api.feedback(thread_id, "Replace the sources here", section_id="policy").json()["change"]
 
     assert (change["section_ids"], change["status"]) == (["policy"], "applied")
 
@@ -111,11 +113,11 @@ def test_unsupported_request_changes_nothing():
 
 
 def test_requests_are_applied_one_after_another():
-    api = Setup(classified("expand_section", 2), classified("expand_section", 3))
+    api = Setup(classified("replace_sources", 2), classified("replace_sources", 3))
     thread_id = api.finished()
 
     api.feedback(thread_id)
-    second = api.feedback(thread_id, "Make section 3 more detailed").json()
+    second = api.feedback(thread_id, "Replace the weak sources in section 3").json()
 
     assert second["change"]["section_ids"] == ["policy"]
     assert second["run"]["version"] == api.get(thread_id)["version"]
@@ -123,12 +125,12 @@ def test_requests_are_applied_one_after_another():
 
 
 def test_edited_outline_then_feedback():
-    api = Setup(classified("expand_section", 1))
+    api = Setup(classified("replace_sources", 1))
     thread_id = start(api.client)
     edited = {"decision": "edit", "sections": [{"title": "Market"}, {"title": "Policy"}]}
     assert approve(api.client, thread_id, edited).status_code == 202
 
-    body = api.feedback(thread_id, "More on section 1").json()
+    body = api.feedback(thread_id, "Replace the sources of section 1").json()
 
     assert [s["id"] for s in body["run"]["report"]["sections"]] == ["market", "policy"]
     assert body["change"]["section_ids"] == ["market"]
@@ -192,7 +194,7 @@ def test_invalid_body_is_422(body):
 
 def test_provider_failure_keeps_the_previous_report_and_can_be_retried():
     writer = Writer()
-    api = Setup(classified("expand_section", 2), classified("expand_section", 2), writer=writer)
+    api = Setup(classified("replace_sources", 2), classified("replace_sources", 2), writer=writer)
     thread_id = api.finished()
     before = api.get(thread_id)
     writer.down = True
@@ -233,7 +235,7 @@ def test_bug_is_500_and_still_rolls_back():
                 raise KeyError("bug")
             return super().__call__(state)
 
-    api = Setup(classified("expand_section", 2), writer=BuggyWriter())
+    api = Setup(classified("replace_sources", 2), writer=BuggyWriter())
     thread_id = api.finished()
 
     error_of(api.feedback(thread_id), 500, "INTERNAL_ERROR")
@@ -261,7 +263,7 @@ def test_feedback_is_traced_on_the_run(monkeypatch):
 
 
 def test_logs_carry_ids_not_the_instruction(caplog):
-    api = Setup(classified("expand_section", 2))
+    api = Setup(classified("replace_sources", 2))
     thread_id = api.finished()
 
     with caplog.at_level(logging.INFO, logger="api.runs"):
