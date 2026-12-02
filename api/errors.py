@@ -10,19 +10,26 @@ Every non-2xx response has this body (`fields` only for 422):
 |--------|-------------------------|------|
 | 404    | `NOT_FOUND`             | Unknown `thread_id` or route |
 | 405    | `METHOD_NOT_ALLOWED`    | Wrong HTTP method for the route |
-| 409    | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one |
+| 409    | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one; ingesting a run that hasn't completed or has no verified section; feedback for a run that isn't completed (or is already executing) |
+| 409    | `NOT_INGESTED`          | Chat about a run whose report isn't in the knowledge base yet (`POST /kb/{id}/ingest` first) |
+| 409    | `REINGEST_REQUIRED`     | The report's knowledge base was built with another embeddings model |
+| 409    | `SESSION_CONFLICT`      | The chat `session_id` belongs to another report |
 | 422    | `VALIDATION_ERROR`      | Invalid body or path; `fields` says where |
 | 429    | `TOO_MANY_RUNS`         | `MAX_ACTIVE_RUNS` runs are executing |
 | 500    | `INTERNAL_ERROR`        | A bug; the traceback is in the server log |
 | 502    | `PLANNER_ERROR`         | The LLM never returned a usable outline |
+| 502    | `ANSWER_ERROR`          | The chat LLM never returned a usable answer |
 | 502    | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
 | 503    | `PROVIDER_RATE_LIMITED` | The LLM provider still answered 429 after the SDK's backoff; see `Retry-After` |
 | 503    | `PROVIDER_AUTH_FAILED`  | The LLM provider refused the key or account (401/403); retrying won't help |
 | 503    | `CONFIG_ERROR`          | A required setting (e.g. an API key) is missing |
 | other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
 
-Provider errors are only classified while a run starts (`POST /research`, the planner).
-Later nodes run in the background: a failure there ends the run with `RunResponse.error`
+Provider errors are classified while a run starts (`POST /research`, the planner), while
+a change request runs (`POST /research/{id}/feedback`, which also rolls the run back to
+its previous report), and in the knowledge-base routes (`POST /kb/{id}/ingest`:
+embeddings; `POST /chat/{id}`: LLM and embeddings). Research nodes after the planner
+run in the background: a failure there ends the run with `RunResponse.error`
 `RUN_FAILED`, whatever the cause.
 
 Messages are fixed text (or our own exception messages): provider exceptions can carry
@@ -52,6 +59,9 @@ from api.runs import (
 )
 from api.schemas import ErrorCode, ErrorDetail, ErrorResponse, FieldError
 from core.config import ConfigError
+from kb.answer import AnswerError
+from kb.sessions import SessionConflictError
+from kb.store import EmbeddingsMismatchError, ReportNotIngestedError
 
 PLANNER_ERROR = "The planner could not produce a usable outline. Try again or rephrase the topic."
 PROVIDER_ERROR = "The LLM provider failed or is unavailable. Try again later."
@@ -63,6 +73,12 @@ TOO_MANY_RUNS = "Too many research runs in progress. Try again later."
 NOT_FOUND = "research run not found"
 VALIDATION_ERROR = "The request is invalid; see fields."
 INTERNAL_ERROR = "Internal server error; details are in the server log."
+NOT_INGESTED = "This report isn't in the knowledge base yet. Ingest it first with POST /kb/{thread_id}/ingest."
+REINGEST_REQUIRED = (
+    "This report's knowledge base was built with another embeddings model. Ingest the report again."
+)
+SESSION_CONFLICT = "This chat session belongs to another report. Omit session_id to start a new session."
+ANSWER_ERROR = "The LLM did not return a usable answer. Try again."
 
 # Retry-After when the provider gave none: free-tier LLM limits are per minute.
 DEFAULT_RETRY_AFTER_SECONDS = 60
@@ -81,6 +97,9 @@ def error_responses(*statuses: int) -> dict[int | str, dict]:
 START_ERRORS = error_responses(422, 429, 500, 502, 503)  # POST /research
 DECIDE_ERRORS = error_responses(404, 409, 422, 429, 500)  # POST /research/{id}/outline
 GET_ERRORS = error_responses(404, 422, 500)  # GET /research/{id}
+INGEST_ERRORS = error_responses(404, 409, 422, 500, 502, 503)  # POST /kb/{id}/ingest
+CHAT_ERRORS = error_responses(404, 409, 422, 500, 502, 503)  # POST /chat/{id}
+FEEDBACK_ERRORS = error_responses(404, 409, 422, 429, 500, 502, 503)  # POST /research/{id}/feedback
 
 
 def error_response(
@@ -121,6 +140,23 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(RunConflictError)
     async def _conflict(request: Request, exc: RunConflictError) -> JSONResponse:
         return error_response(409, "RUN_CONFLICT", str(exc))  # our own fixed messages
+
+    @app.exception_handler(ReportNotIngestedError)
+    async def _not_ingested(request: Request, exc: ReportNotIngestedError) -> JSONResponse:
+        return error_response(409, "NOT_INGESTED", NOT_INGESTED)
+
+    @app.exception_handler(EmbeddingsMismatchError)
+    async def _reingest(request: Request, exc: EmbeddingsMismatchError) -> JSONResponse:
+        return error_response(409, "REINGEST_REQUIRED", REINGEST_REQUIRED)
+
+    @app.exception_handler(SessionConflictError)
+    async def _session_conflict(request: Request, exc: SessionConflictError) -> JSONResponse:
+        return error_response(409, "SESSION_CONFLICT", SESSION_CONFLICT)
+
+    @app.exception_handler(AnswerError)
+    async def _answer_error(request: Request, exc: AnswerError) -> JSONResponse:
+        # Fixed text: the exception can quote malformed LLM output.
+        return error_response(502, "ANSWER_ERROR", ANSWER_ERROR)
 
     @app.exception_handler(TooManyRunsError)
     async def _too_many_runs(request: Request, exc: TooManyRunsError) -> JSONResponse:

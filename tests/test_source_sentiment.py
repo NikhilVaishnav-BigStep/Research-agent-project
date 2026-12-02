@@ -23,6 +23,10 @@ from agents.analysis.state import (
 )
 from core.models import Claim, Report, Section, SectionStatus, Source
 
+# The LLM-backed analysis nodes (T027 sentiment, T029 recommendations) run as stubs here;
+# source sentiment uses the real node (with conftest's offline model, or a FakeClassifier).
+NO_LLM = {"sentiment": stubs.sentiment, "recommendations": stubs.recommendations}
+
 # Captured at import, before conftest replaces it with an offline fake.
 REAL_LOAD_CLASSIFIER = node_module._load_classifier
 
@@ -272,7 +276,7 @@ def test_invalid_node_arguments_are_rejected():
 
 def test_graph_runs_source_sentiment_between_sentiment_and_recommendations():
     report = make_report(src("S1", "good"), src("S2", "bad"))
-    graph = build_analysis_graph({"sentiment": stubs.sentiment, "source_sentiment": make_source_sentiment_node(FakeClassifier())})
+    graph = build_analysis_graph({**NO_LLM, "source_sentiment": make_source_sentiment_node(FakeClassifier())})
     result = graph.invoke(new_analysis_state(report))
     assert {sid: r.label for sid, r in result["source_sentiments"].items()} == {"S1": "positive", "S2": "negative"}
     assert result["overall_sentiment"] is not None  # T027's results are untouched
@@ -280,7 +284,7 @@ def test_graph_runs_source_sentiment_between_sentiment_and_recommendations():
 
 def test_default_graph_is_offline_in_tests():
     """conftest replaces the model loader, so the default node never downloads anything."""
-    result = build_analysis_graph({"sentiment": stubs.sentiment}).invoke(new_analysis_state(make_report(src("S1"))))
+    result = build_analysis_graph(NO_LLM).invoke(new_analysis_state(make_report(src("S1"))))
     assert result["source_sentiments"]["S1"].label == "neutral"
 
 
@@ -291,7 +295,7 @@ def test_stub_marks_readable_cited_sources_neutral():
 
 def test_results_survive_checkpointing():
     graph = build_analysis_graph(
-        {"sentiment": stubs.sentiment, "source_sentiment": make_source_sentiment_node(FakeClassifier())},
+        {**NO_LLM, "source_sentiment": make_source_sentiment_node(FakeClassifier())},
         checkpointer=InMemorySaver(serde=checkpoint_serde()),
     )
     config = {"configurable": {"thread_id": "t"}}

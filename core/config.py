@@ -25,6 +25,7 @@ ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_CHECKPOINT_DB = Path("data/checkpoints.sqlite")
 DEFAULT_CACHE_DB = Path("data/cache.sqlite")
 DEFAULT_CHROMA_DIR = Path("data/chroma")
+DEFAULT_CHAT_DB = Path("data/chat.sqlite")
 
 LLMProvider = Literal["groq", "gemini"]
 EmbeddingsProvider = Literal["huggingface", "gemini"]
@@ -80,6 +81,14 @@ class Settings(BaseSettings):
         ge=0.0,
         le=1.0,
         description="Chunks scoring below this (cosine similarity, 0-1) are not returned.",
+    )
+
+    # --- Report chatbot (T035) ---
+    # Chat history per session, in this SQLite file (relative paths are resolved against
+    # the project root). Follow-up questions are rewritten from the last turns.
+    chat_db: Path = DEFAULT_CHAT_DB
+    chat_history_turns: int = Field(
+        default=4, ge=0, le=20, description="Earlier turns used to rewrite a follow-up question (0 = none)."
     )
 
     # --- Web search ---
@@ -155,6 +164,10 @@ class Settings(BaseSettings):
     def cache_db_path(self) -> Path:
         """Absolute path of the disk cache (same rules as `checkpoint_db_path`)."""
         return _resolve_db_path(self.cache_db, DEFAULT_CACHE_DB)
+
+    def chat_db_path(self) -> Path:
+        """Absolute path of the chat history database (an empty value counts as unset)."""
+        return _resolve_db_path(self.chat_db, DEFAULT_CHAT_DB)
 
     def chroma_dir_path(self) -> Path:
         """Absolute path of the Chroma directory (same rules as `checkpoint_db_path`)."""

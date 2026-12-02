@@ -47,9 +47,11 @@ from agents.research.approval import (
     thread_config,
 )
 from agents.research.checkpoint import get_checkpointer
+from agents.research.compile import compile_report
+from agents.research.feedback import latest_change, submit_feedback
 from agents.research.graph import APPROVAL_NODE, NodeFn, build_research_graph
 from agents.research.planner import PlannerError
-from agents.research.state import Outline
+from agents.research.state import ChangeRequest, Outline
 from api.schemas import ErrorDetail, RunResponse, RunStatus
 from core.config import ConfigError
 from core.models import Report
@@ -124,6 +126,18 @@ def is_provider_error(exc: BaseException) -> bool:
     return any(cls.__module__.split(".")[0] in PROVIDER_PACKAGES for cls in type(exc).__mro__)
 
 
+def provider_failure(exc: BaseException) -> ProviderError | None:
+    """The API error for a provider failure (429 -> rate limited, 401/403 -> auth,
+    any other provider/network error -> ProviderError), or None if `exc` isn't one."""
+    if is_rate_limit_error(exc):
+        return ProviderRateLimitedError(retry_after_seconds(exc))
+    if is_auth_error(exc):
+        return ProviderAuthError()
+    if is_provider_error(exc):
+        return ProviderError(type(exc).__name__)
+    return None
+
+
 class ResearchRuns:
     """Starts runs, applies outline decisions, resumes and reads runs (one thread per run)."""
 
@@ -195,12 +209,9 @@ class ResearchRuns:
                 type(exc).__name__,
                 exc_info=not expected,
             )
-            if not expected and is_rate_limit_error(exc):
-                raise ProviderRateLimitedError(retry_after_seconds(exc)) from exc
-            if not expected and is_auth_error(exc):
-                raise ProviderAuthError() from exc
-            if not expected and is_provider_error(exc):
-                raise ProviderError(type(exc).__name__) from exc
+            mapped = None if expected else provider_failure(exc)
+            if mapped is not None:
+                raise mapped from exc
             raise
         finally:
             self._release(thread_id)
@@ -233,6 +244,74 @@ class ResearchRuns:
             decision.decision,
             len(decision.sections or []),
         )
+
+    def feedback(
+        self, thread_id: str, instruction: str, section_id: str | None = None
+    ) -> tuple[RunResponse, ChangeRequest]:
+        """Apply one change request to the completed run (T018's feedback router and
+        section update) and return the updated run and how the request was handled.
+
+        Runs in the request (the caller waits): only the target sections are searched,
+        read, written and verified again. If it fails, the thread is forked back to the
+        finished checkpoint it had before, so the run stays `completed` with its previous
+        report and the same request can simply be sent again.
+
+        Raises:
+            RunNotFoundError: unknown thread_id.
+            RunConflictError: the run is executing, waiting for its outline, or failed.
+            TooManyRunsError: MAX_ACTIVE_RUNS runs are already executing.
+            ProviderRateLimitedError / ProviderAuthError / ProviderError: a provider failed.
+        """
+        snapshot = self._snapshot(thread_id)
+        if not snapshot.values:
+            raise RunNotFoundError(thread_id)
+        if snapshot.interrupts or snapshot.next:  # waiting for its outline, failed or stopped
+            status, _ = self._status(thread_id, snapshot)  # takes self._lock: call it outside
+            raise RunConflictError(f"the run is {status.replace('_', ' ')}; feedback applies to a completed report")
+        with self._lock:  # check-and-claim in one step: a concurrent request gets a 409
+            if thread_id in self._active:
+                raise RunConflictError("the run is already running")
+            if len(self._active) >= MAX_ACTIVE_RUNS:
+                raise TooManyRunsError(f"{len(self._active)} research runs are already executing")
+            self._active.add(thread_id)
+        logger.info(
+            "research.feedback thread_id=%s instruction_chars=%d section_id=%s",
+            thread_id,
+            len(instruction),
+            section_id,
+        )
+        try:
+            config = run_config("research", topic=snapshot.values["topic"], thread_id=thread_id)
+            state = submit_feedback(self._graph, thread_id, instruction, section_id=section_id, config=config)
+        except Exception as exc:
+            mapped = provider_failure(exc)
+            logger.error(
+                "research.feedback_failed thread_id=%s error_type=%s",
+                thread_id,
+                type(exc).__name__,
+                exc_info=mapped is None,
+            )
+            self._graph.update_state(snapshot.config, None)  # back to the finished report
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        finally:
+            self._release(thread_id)
+        change = latest_change(state)
+        if change is None:  # submit_feedback always records one; guard against a silent no-op
+            raise RuntimeError("feedback was not recorded")
+        logger.info(
+            "research.feedback_handled thread_id=%s status=%s change_type=%s updated=%d kept=%d",
+            thread_id,
+            change.status,
+            change.change_type,
+            len(change.updated),
+            len(change.kept),
+        )
+        run = self.get(thread_id)
+        if run is None:
+            raise RunNotFoundError(thread_id)
+        return run, change
 
     def resume(self, thread_id: str, decision: OutlineDecision) -> None:
         """Continue a run claimed by `decide` to the end (runs as a background task).
@@ -313,6 +392,42 @@ class ResearchRuns:
         return report, None
 
     # ------------------------------------------------------------------ helpers
+
+    def topic(self, thread_id: str) -> str:
+        """The run's topic.
+
+        Raises:
+            RunNotFoundError: unknown thread_id.
+        """
+        values = self._snapshot(thread_id).values
+        if not values:
+            raise RunNotFoundError(thread_id)
+        return values["topic"]
+
+    def verified_report(self, thread_id: str) -> Report:
+        """The finished run's report with only its verified sections (`compile_report`),
+        for the knowledge base (T036).
+
+        Raises:
+            RunNotFoundError: unknown thread_id.
+            RunConflictError: the run hasn't completed, its report failed citation
+                integrity, or no section was verified.
+        """
+        snapshot = self._snapshot(thread_id)
+        values = snapshot.values
+        if not values:
+            raise RunNotFoundError(thread_id)
+        status, _ = self._status(thread_id, snapshot)
+        if status != "completed":
+            raise RunConflictError(f"the run is {status.replace('_', ' ')}; only a completed run can be ingested")
+        try:
+            report = compile_report(values)
+        except ValueError as exc:  # pydantic ValidationError included: citation integrity
+            logger.error("kb.integrity_failed thread_id=%s error_type=%s", thread_id, type(exc).__name__)
+            raise RunConflictError("the run's report failed citation integrity; it can't be ingested") from exc
+        if not report.sections:
+            raise RunConflictError("the run has no verified sections to ingest")
+        return report
 
     def _snapshot(self, thread_id: str) -> StateSnapshot:
         return self._graph.get_state(thread_config(thread_id))

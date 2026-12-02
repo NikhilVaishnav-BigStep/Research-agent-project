@@ -47,6 +47,8 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `CHROMA_DIR`        | `data/chroma`             | Chroma directory for the knowledge base, one collection per report (relative to project root) |
 | `RETRIEVER_K`       | `4`                       | Most chunks the retriever returns per question (1–50) |
 | `RETRIEVER_MIN_SCORE` | `0.5`                   | Lowest relevance score returned (cosine similarity, 0–1); tuned for bge-small |
+| `CHAT_DB`           | `data/chat.sqlite`        | SQLite file with each chat session's history (relative to project root) |
+| `CHAT_HISTORY_TURNS`| `4`                       | Earlier turns used to rewrite a follow-up into a standalone question (0–20) |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
@@ -148,6 +150,42 @@ delete_report(thread_id)
 - Each collection records the embeddings model it was built with. Searching it with another model raises `EmbeddingsMismatchError`; ingest the report again to rebuild it with the new model.
 - Chroma's anonymized telemetry is switched off.
 
+### Grounded answers
+
+Answer a question from the report only, with citations, or say "I don't know":
+
+```python
+from kb.answer import answer_question
+
+answer = answer_question(thread_id, "How fast are EV sales growing?")
+answer.status      # "answered" or "not_found"
+answer.text        # "EV sales grew 40% in 2025 [1]."  (plain text: escape it when rendering)
+for c in answer.citations:   # what each number points to
+    print(c.number, c.section_title, c.source_urls)
+```
+
+- The LLM sees only the retrieved chunks (`RETRIEVER_K`, `RETRIEVER_MIN_SCORE`) and must cite them; a paragraph without a citation is dropped. Each citation number names the report section and the sources behind it, taken from the retrieved chunks, never from the model's text.
+- "I don't know: the report doesn't cover that." comes back (`status="not_found"`, with a `reason`) when no chunk clears the threshold (the LLM isn't called), when the model says the passages don't answer the question, or when none of its paragraphs cites a passage.
+- `answer.contexts` lists the retrieved chunks and their scores, for evaluation.
+
+### Chat with follow-up questions
+
+`chat()` adds conversation memory: each session belongs to one report and keeps its turns in `CHAT_DB`.
+
+```python
+from kb.chat import chat
+from kb.sessions import ChatSessions
+
+sessions = ChatSessions.from_settings()
+reply = chat(thread_id, "How fast are EV sales growing?", sessions=sessions)   # new session
+reply = chat(thread_id, "And in 2024?", sessions=sessions, session_id=reply.session_id)
+reply.standalone_question   # "How fast were EV sales growing in 2024?"
+reply.answer                # grounded answer with citations, or "I don't know"
+```
+
+- A follow-up is rewritten into a standalone question from the last `CHAT_HISTORY_TURNS` turns before it is searched and answered; the first question of a session is used as is. If the rewrite fails, the original question is used.
+- A session is bound to the report of its first turn; using it with another report raises `SessionConflictError`. A turn is stored only after an answer was produced.
+
 ## Run the API
 
 ```bash
@@ -198,6 +236,30 @@ curl http://127.0.0.1:8000/research/<thread_id>
 
 The report is checked for citation integrity before it is returned: if a claim cites a source the report does not hold, `report` is `null` and `error.code` is `INTEGRITY_FAILED` (status and outline are still returned; the details are in the server log). `GET /health` returns `{"status": "ok"}`.
 
+Once the run is `completed`, ask for changes to the report (T018/T020); only the affected sections are re-researched, and the call returns when they are done:
+
+```bash
+curl -X POST localhost:8000/research/<thread_id>/feedback -H 'content-type: application/json' \
+     -d '{"instruction": "Make section 2 more detailed"}'     # 200 {"thread_id", "change", "run"}
+```
+
+- `change` says how the request was handled: `change_type` (`add_subtopic`, `expand_section`, `replace_sources` or `unsupported`), the target `section_ids`, `status` (`applied`, `partial`, `failed` or `unsupported`) and which sections were `updated` or `kept`. `run` is the updated run (`report`, `version` +1 when a section changed), as `GET /research/{thread_id}` returns it from then on.
+- Add `"section_id"` to fix the target section; otherwise it is found from the instruction ("section 3").
+- A run that is still waiting for its outline, running, or failed gets `409`. If the update fails (e.g. a provider error), the run goes back to its previous report, still `completed`, and the same request can be sent again.
+
+Then chat with the finished report (T036):
+
+```bash
+curl -X POST localhost:8000/kb/<thread_id>/ingest              # 200 {"report_id", "sections", "chunks", "embeddings"}
+curl -X POST localhost:8000/chat/<thread_id> -H 'content-type: application/json' \
+     -d '{"question": "How fast are EV sales growing?"}'        # 200, with a new session_id
+curl -X POST localhost:8000/chat/<thread_id> -H 'content-type: application/json' \
+     -d '{"question": "And in 2024?", "session_id": "<session_id>"}'   # follow-up in the same conversation
+```
+
+- Ingest works once the run is `completed` and puts in only its verified sections; call it again to replace the earlier version.
+- A chat reply has `answer` (plain text with citation numbers; escape it when rendering), `citations` (for each number: section and sources), `status` (`answered` or `not_found`, with `answer` "I don't know: the report doesn't cover that."), `reason` for `not_found`, and `standalone_question` (what a follow-up was rewritten to). Omit `session_id` to start a conversation; send the returned one with follow-ups. A session stays with the report it started on.
+
 At most 8 runs can execute at once (`MAX_ACTIVE_RUNS` in `api/runs.py`): a run counts while its planner runs (step 1) and from its outline decision until it finishes (step 2). Runs waiting for approval don't count. Beyond the cap, steps 1 and 2 return `429`.
 
 Every error response has the same body (`api/errors.py`); `fields` appears only on `422`:
@@ -212,18 +274,22 @@ Every error response has the same body (`api/errors.py`); `fields` appears only 
 |--------|-------------------------|------|
 | `404`  | `NOT_FOUND`             | Unknown `thread_id` (GET or outline decision) or unknown route |
 | `405`  | `METHOD_NOT_ALLOWED`    | Wrong HTTP method; see the `Allow` header |
-| `409`  | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one (already approved, running or finished) |
+| `409`  | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one (already approved, running or finished); ingesting a run that hasn't completed or has no verified section; feedback for a run that isn't completed or is already executing |
+| `409`  | `NOT_INGESTED`          | Chat about a run whose report hasn't been ingested yet (`POST /kb/{thread_id}/ingest` first) |
+| `409`  | `REINGEST_REQUIRED`     | The report was ingested with another embeddings model; ingest it again |
+| `409`  | `SESSION_CONFLICT`      | The chat `session_id` belongs to another report; omit it to start a new session |
 | `422`  | `VALIDATION_ERROR`      | Invalid body: for step 1 a missing, non-string, blank or > 500-character `topic`; for step 2 an unknown `decision`, `edit` without sections, `approve` with sections; unknown fields in either. `fields` gives each location and pydantic's reason, without the submitted value |
 | `429`  | `TOO_MANY_RUNS`         | 8 runs are already executing; try again later |
 | `500`  | `INTERNAL_ERROR`        | A bug; the traceback is in the server log |
 | `502`  | `PLANNER_ERROR`         | The planner returned an unusable outline after its retries |
+| `502`  | `ANSWER_ERROR`          | The chat LLM didn't return a usable answer |
 | `502`  | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
 | `503`  | `PROVIDER_RATE_LIMITED` | The LLM provider still answered `429` after `LLM_MAX_RETRIES` backoff retries; wait for `Retry-After` (the provider's value, else 60 s) |
 | `503`  | `PROVIDER_AUTH_FAILED`  | The LLM provider refused the key or account (`401`/`403`: bad key, API not enabled, region or billing); retrying won't help until it is fixed |
 | `503`  | `CONFIG_ERROR`          | A required API key is missing; the message names the variable (e.g. `GROQ_API_KEY`) |
 | other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
 
-Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 only (the planner runs inside the request). A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
+Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 (the planner runs inside the request), from feedback requests, and from the ingest and chat routes. A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
 
 Treat the `code` values as the API contract: clients should branch on `code` (and `Retry-After`), not on `message`.
 

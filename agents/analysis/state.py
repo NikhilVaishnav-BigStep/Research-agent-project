@@ -80,6 +80,7 @@ def section_hash(section: Section) -> str:
     return hashlib.sha256(f"{section.title}\n\n{section_text(section)}".encode()).hexdigest()
 
 
+
 class OverallSentiment(_Model):
     """Sentiment on the topic across the whole report."""
 
@@ -133,7 +134,7 @@ class RecommendationItem(_Model):
 
 
 class Recommendations(_Model):
-    """Key takeaways, opportunities, risks and suggested next steps (filled by T029)."""
+    """Key takeaways, opportunities, risks and suggested next steps (T029)."""
 
     takeaways: list[RecommendationItem] = Field(default_factory=list)
     opportunities: list[RecommendationItem] = Field(default_factory=list)

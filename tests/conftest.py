@@ -52,6 +52,8 @@ def isolated_env(monkeypatch, tmp_path):
     monkeypatch.setenv("CACHE_DB", str(tmp_path / "cache.sqlite"))
     # Likewise the knowledge base's Chroma directory (T033): never data/chroma.
     monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "chroma"))
+    # And the chat history (T035): never data/chat.sqlite.
+    monkeypatch.setenv("CHAT_DB", str(tmp_path / "chat.sqlite"))
     config.get_settings.cache_clear()
     search._default_search.cache_clear()
     cache._default_cache.cache_clear()

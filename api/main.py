@@ -9,6 +9,8 @@ Run it locally (one worker, default 127.0.0.1 bind):
     curl -i -X POST localhost:8000/research/<thread_id>/outline \\
          -H 'content-type: application/json' -d '{"decision": "approve"}'   # 202, running
     curl localhost:8000/research/<thread_id>                  # status + report
+    curl -X POST localhost:8000/research/<thread_id>/feedback \\
+         -H 'content-type: application/json' -d '{"instruction": "Make section 2 more detailed"}'
 
 Runs pause after the planner until the outline is approved or edited (T017). They are
 stored in the SQLite checkpoint file (`CHECKPOINT_DB`), so a paused run survives a
@@ -29,13 +31,32 @@ from contextlib import asynccontextmanager
 from fastapi import BackgroundTasks, FastAPI, Request, Response
 
 from agents.research.approval import OutlineDecision
-from api.errors import DECIDE_ERRORS, GET_ERRORS, START_ERRORS, install_error_handlers
+from api.errors import (
+    CHAT_ERRORS,
+    DECIDE_ERRORS,
+    FEEDBACK_ERRORS,
+    GET_ERRORS,
+    INGEST_ERRORS,
+    START_ERRORS,
+    install_error_handlers,
+)
+from api.kb import ReportKnowledgeBase
 from api.runs import ResearchRuns, RunNotFoundError
-from api.schemas import DecisionResponse, ResearchRequest, RunResponse, StartResponse
+from api.schemas import (
+    ChatRequest,
+    ChatResponse,
+    DecisionResponse,
+    FeedbackRequest,
+    FeedbackResponse,
+    IngestResponse,
+    ResearchRequest,
+    RunResponse,
+    StartResponse,
+)
 
 
-def create_app(runs: ResearchRuns | None = None) -> FastAPI:
-    """Build the API around `runs`, or open SQLite-backed runs at startup when none is given.
+def create_app(runs: ResearchRuns | None = None, kb: ReportKnowledgeBase | None = None) -> FastAPI:
+    """Build the API around `runs` and `kb`, or open SQLite-backed ones at startup when not given.
 
     POST routes are sync `def`, so blocking LLM calls run in FastAPI's threadpool. GET and
     /health are `async`: they only read state, so polling never waits on that pool.
@@ -44,23 +65,32 @@ def create_app(runs: ResearchRuns | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Opened here, not at import, so importing api.main touches no settings or files.
-        owned = None
+        owned_runs = owned_kb = None
         if runs is None:
-            owned = app.state.runs = ResearchRuns.from_settings()
+            owned_runs = app.state.runs = ResearchRuns.from_settings()
+        if kb is None:
+            owned_kb = app.state.kb = ReportKnowledgeBase.from_settings(app.state.runs)
         try:
             yield
         finally:
-            if owned is not None:
-                owned.close()
+            if owned_kb is not None:
+                owned_kb.close()
+            if owned_runs is not None:
+                owned_runs.close()
 
     app = FastAPI(title="ResearchPilot API", lifespan=lifespan)
     if runs is not None:
         app.state.runs = runs
+    if kb is not None:
+        app.state.kb = kb
 
     install_error_handlers(app)  # one error body for every error (api/errors.py)
 
     def get_runs(request: Request) -> ResearchRuns:
         return request.app.state.runs
+
+    def get_kb(request: Request) -> ReportKnowledgeBase:
+        return request.app.state.kb
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -96,6 +126,18 @@ def create_app(runs: ResearchRuns | None = None) -> FastAPI:
         response.headers["Location"] = f"/research/{thread_id}"
         return DecisionResponse(thread_id=thread_id, status="running")
 
+    @app.post(
+        "/research/{thread_id}/feedback",
+        response_model=FeedbackResponse,
+        responses=FEEDBACK_ERRORS,
+    )
+    def give_feedback(thread_id: str, body: FeedbackRequest, request: Request) -> FeedbackResponse:
+        """Apply a change request to the completed report ("Make section 3 more detailed",
+        "Replace the weak sources in section 2") and return the updated run. Only the
+        affected sections are re-researched; the request waits until they are done."""
+        run, change = get_runs(request).feedback(thread_id, body.instruction, body.section_id)
+        return FeedbackResponse(thread_id=thread_id, change=change, run=run)
+
     @app.get("/research/{thread_id}", response_model=RunResponse, responses=GET_ERRORS)
     async def get_research(thread_id: str, request: Request) -> RunResponse:
         """Status, outline and report of one run."""
@@ -103,6 +145,28 @@ def create_app(runs: ResearchRuns | None = None) -> FastAPI:
         if run is None:
             raise RunNotFoundError(thread_id)
         return run
+
+    @app.post("/kb/{thread_id}/ingest", response_model=IngestResponse, responses=INGEST_ERRORS)
+    def ingest_report(thread_id: str, request: Request) -> IngestResponse:
+        """Put the completed run's verified report into the knowledge base (T036).
+        Run it again to replace the earlier version."""
+        return get_kb(request).ingest(thread_id)
+
+    @app.post("/chat/{thread_id}", response_model=ChatResponse, responses=CHAT_ERRORS)
+    def chat_with_report(thread_id: str, body: ChatRequest, request: Request) -> ChatResponse:
+        """Ask about the run's ingested report. Omit `session_id` to start a conversation;
+        send the returned one with follow-up questions."""
+        reply = get_kb(request).chat(thread_id, body.question, body.session_id)
+        answer = reply.answer
+        return ChatResponse(
+            session_id=reply.session_id,
+            question=reply.question,
+            standalone_question=reply.standalone_question,
+            status=answer.status,
+            answer=answer.text,
+            citations=answer.citations,
+            reason=answer.reason,
+        )
 
     return app
 

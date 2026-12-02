@@ -29,6 +29,9 @@ def planner(state: ResearchState) -> dict[str, Any]:
         "section_sources": Overwrite({}),
         "verification": Overwrite({}),
         "rewrites": Overwrite({}),
+        "feedback": Overwrite([]),
+        "changes": Overwrite([]),
+        "pending_change": None,
     }
 
 

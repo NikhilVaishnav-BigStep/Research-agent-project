@@ -16,8 +16,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agents.research.state import ErrorRecord, Outline
+from agents.research.state import ChangeRequest, ErrorRecord, Outline
 from core.models import Report
+from kb.answer import AnswerStatus, Citation, NotFoundReason
 
 # awaiting_approval: paused after the planner (T017) until POST /research/{id}/outline.
 RunStatus = Literal["awaiting_approval", "running", "completed", "failed"]
@@ -40,6 +41,10 @@ ErrorCode = Literal[
     "RUN_FAILED",
     "RUN_STOPPED",
     "INTEGRITY_FAILED",
+    "NOT_INGESTED",
+    "REINGEST_REQUIRED",
+    "SESSION_CONFLICT",
+    "ANSWER_ERROR",
 ]
 
 
@@ -106,3 +111,72 @@ class RunResponse(BaseModel):
     version: int
     errors: list[ErrorRecord]
     error: ErrorDetail | None = None
+
+
+# --- Knowledge base and chat (T036) --------------------------------------------------
+
+
+class IngestResponse(BaseModel):
+    """Returned by `POST /kb/{thread_id}/ingest`: what was stored for the run's report."""
+
+    report_id: str
+    sections: int = Field(description="Verified sections ingested.")
+    chunks: int
+    embeddings: str = Field(description="The embeddings model the collection was built with.")
+
+
+class ChatRequest(BaseModel):
+    """Body of `POST /chat/{thread_id}`. Omit `session_id` to start a new conversation."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    question: str = Field(min_length=1, max_length=500)
+    session_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        pattern=r"^[A-Za-z0-9_-]+$",
+        description="From an earlier reply, to ask a follow-up in the same conversation.",
+    )
+
+
+class ChatResponse(BaseModel):
+    """Returned by `POST /chat/{thread_id}`: a grounded answer with citations, or "I don't know".
+
+    `answer` is plain text with citation numbers ([1], [1, 2]); each number is described in
+    `citations` (report section and sources). Clients must escape `answer` when rendering.
+    """
+
+    session_id: str
+    question: str
+    standalone_question: str = Field(description="The question that was searched (follow-ups are rewritten).")
+    status: AnswerStatus
+    answer: str
+    citations: list[Citation]
+    reason: NotFoundReason | None = None
+
+
+# --- Feedback on a finished report (T020) -------------------------------------------
+
+
+class FeedbackRequest(BaseModel):
+    """Body of `POST /research/{thread_id}/feedback`: one change request.
+
+    `section_id` (optional) fixes the target section; otherwise the router finds it
+    from the instruction ("Make section 3 more detailed").
+    """
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    instruction: str = Field(min_length=1, max_length=1000)
+    section_id: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class FeedbackResponse(BaseModel):
+    """Returned by `POST /research/{thread_id}/feedback`: how the request was handled and
+    the updated run (its `report` and `version`)."""
+
+    thread_id: str
+    change: ChangeRequest
+    run: RunResponse
+

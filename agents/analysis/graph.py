@@ -26,11 +26,12 @@ Each `run_analysis` / `new_analysis_state` input resets the previous results on 
 thread. The recommendations node's output is checked against the report
 (`Recommendations.check_sections`): an item citing an unknown section fails the run.
 
-Nodes run in NODE_ORDER. Sentiment (T027, agents/analysis/sentiment.py, LLM) and source
-sentiment (T028, agents/analysis/source_sentiment.py, local Hugging Face model) are
-real; recommendations (T029) is a stub from agents/analysis/stubs.py until its ticket
-lands. Pass `nodes=` to override any node, e.g. `{"sentiment": stubs.sentiment,
-"source_sentiment": stubs.source_sentiment}` to run without an LLM or model.
+Nodes run in NODE_ORDER: sentiment (T027, agents/analysis/sentiment.py, LLM), source
+sentiment (T028, agents/analysis/source_sentiment.py, local Hugging Face model) and
+recommendations (T029, agents/analysis/recommendations.py, LLM). Pass `nodes=` to
+override any node, e.g. `{"sentiment": stubs.sentiment, "source_sentiment":
+stubs.source_sentiment, "recommendations": stubs.recommendations}` to run without an
+LLM or model.
 """
 
 import inspect
@@ -42,7 +43,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
-from agents.analysis import stubs
+from agents.analysis.recommendations import recommendations
 from agents.analysis.sentiment import sentiment
 from agents.analysis.source_sentiment import source_sentiment
 from agents.analysis.state import AnalysisState, Recommendations, new_analysis_state
@@ -57,7 +58,7 @@ NODE_ORDER: tuple[str, ...] = ("sentiment", "source_sentiment", "recommendations
 DEFAULT_NODES: dict[str, NodeFn] = {
     "sentiment": sentiment,
     "source_sentiment": source_sentiment,
-    "recommendations": stubs.recommendations,
+    "recommendations": recommendations,
 }
 
 
