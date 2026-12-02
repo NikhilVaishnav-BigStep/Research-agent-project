@@ -17,9 +17,9 @@ Traceability: every item must cite at least one real report section.
 * The graph checks the result again (`Recommendations.check_sections`), so a bug here
   cannot ship an untraceable item.
 
-Results: `state["recommendations"]` (`Recommendations`), with `report_hash` set to
-`state.report_hash(report)`. A run whose stored recommendations have the same hash
-makes no call; an edited report is redone.
+Results: `state["recommendations"]` (`Recommendations`). The node always makes its
+call: `new_analysis_state` resets every result, so each `run_analysis` redoes the whole
+analysis (sentiment included) for the report it is given.
 
 Failures: a malformed answer (no structured output, invalid shape) or an answer with no
 usable item raises `RecommendationsError`, and provider errors propagate, so the run
@@ -42,7 +42,6 @@ from agents.analysis.state import (
     RecommendationItem,
     Recommendations,
     SectionSentiment,
-    report_hash,
     section_text,
 )
 from agents.research.prompting import escape_attr, escape_text, one_line
@@ -177,21 +176,17 @@ def clean_draft(draft: RecommendationsDraft, report: Report) -> tuple[Recommenda
         kept[category] = items
     if not any(kept.values()):
         raise RecommendationsError(f"{_MALFORMED} no recommendation that cites a report section")
-    return Recommendations(**kept, report_hash=report_hash(report)), problems
+    return Recommendations(**kept), problems
 
 
 def make_recommendations_node(llm: BaseChatModel | None = None):
     """Recommendations node bound to `llm`.
 
-    The default is `get_llm(temperature=0)`, created only when something needs doing.
+    The default is `get_llm(temperature=0)`, created when the node runs.
     """
 
     def recommendations(state: AnalysisState) -> dict[str, Any]:
         report = state["report"]
-        existing = state.get("recommendations")
-        if existing is not None and existing.report_hash == report_hash(report):
-            return {}
-
         model = llm
         if model is None:
             from core.llm import get_llm  # here so importing this module needs no API key

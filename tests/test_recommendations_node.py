@@ -27,7 +27,6 @@ from agents.analysis.state import (
     SectionSentiment,
     checkpoint_serde,
     new_analysis_state,
-    report_hash,
 )
 from core.config import ConfigError
 from core.models import Claim, Report, Section, SectionStatus, Source
@@ -107,7 +106,6 @@ def test_four_lists_each_traceable_to_report_sections():
     assert recs.takeaways == [RecommendationItem(text="EV sales are growing fast.", section_ids=["market"])]
     assert recs.risks[0].section_ids == ["risks"]
     assert recs.next_steps[0].section_ids == ["risks", "market"]
-    assert recs.report_hash == report_hash(rep)
     assert recs.check_sections(rep) is recs
     assert "errors" not in update
 
@@ -240,38 +238,20 @@ def test_missing_api_key_raises_config_error():
         recommendations(node_state(report()))
 
 
-# ------------------------------------------------------------------------- staleness
+# ------------------------------------------------------------------------------ re-run
 
 
-def test_same_report_makes_no_call():
-    rep = report()
-    state = node_state(rep)
-    state["recommendations"] = run(rep, FakeLLM())["recommendations"]
-    llm = FakeLLM()
-    assert run(rep, llm, state) == {}
-    assert llm.prompts == []
-
-
-def test_edited_report_is_redone():
-    before = report()
-    state = node_state(before)
-    state["recommendations"] = run(before, FakeLLM())["recommendations"]
-
-    after = report(section("Market", "Sales collapsed 60%"), section("Risks", "Charging is scarce"))
-    state["report"] = after
-    llm = FakeLLM()
-    update = run(after, llm, state)
-    assert len(llm.prompts) == 1 and "Sales collapsed 60%" in llm.prompts[0]
-    assert update["recommendations"].report_hash == report_hash(after) != report_hash(before)
-
-
-def test_recommendations_without_hash_are_redone():
-    rep = report()
-    state = node_state(rep)
-    state["recommendations"] = Recommendations(takeaways=[RecommendationItem(text="old", section_ids=["market"])])
-    llm = FakeLLM()
-    run(rep, llm, state)
-    assert len(llm.prompts) == 1
+def test_every_run_on_the_same_thread_calls_the_llm():
+    """run_analysis resets every result, so a re-run (same report, same thread) redoes the call."""
+    llm = FakeLLM(GOOD, GOOD)
+    graph = build_analysis_graph(
+        {"sentiment": stubs.sentiment, "recommendations": make_recommendations_node(llm)},
+        checkpointer=InMemorySaver(serde=checkpoint_serde()),
+    )
+    first = run_analysis(report(), thread_id="same", graph=graph)
+    second = run_analysis(report(), thread_id="same", graph=graph)
+    assert len(llm.prompts) == 2
+    assert second["recommendations"] == first["recommendations"]
 
 
 # ------------------------------------------------------------------------------ graph
@@ -286,7 +266,6 @@ def test_checkpointed_graph_round_trips_recommendations():
     graph.invoke(new_analysis_state(report()), config)
     saved = graph.get_state(config).values["recommendations"]
     assert isinstance(saved, Recommendations) and isinstance(saved.risks[0], RecommendationItem)
-    assert saved.report_hash == report_hash(report())
 
 
 def test_llm_call_is_traced_under_the_node():

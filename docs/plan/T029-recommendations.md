@@ -5,8 +5,8 @@ next steps, each linked to a real section ID.
 **Done when (default):** the analysis graph's `recommendations` node is a real LLM node
 that fills `state["recommendations"]` with the four lists; every stored item cites at
 least one written section of the report (untraceable citations and items are dropped
-and logged, never stored); an unchanged report is not re-analysed and an edited one is;
-the result can be rendered as Markdown with section titles; tests are offline.
+and logged, never stored); the result can be rendered as Markdown with section
+titles; tests are offline.
 **Depends on:** T026 (analysis graph and state, `RecommendationItem` / `Recommendations`,
 graph-level `check_sections`), T027 (section and overall sentiment used as context).
 **Branch:** `feat/T029-recommendations` off `main`. T028 (per-source sentiment, PR #33)
@@ -32,20 +32,25 @@ touches the same graph lines; whichever merges second resolves a small conflict 
 * **Failures:** malformed answer, no structured output, or nothing traceable →
   `RecommendationsError`; provider errors propagate. A single call has no partial
   result worth keeping, so the run fails loudly and a re-run retries.
-* **Staleness:** `Recommendations.report_hash` = `report_hash(report)` (sha256 of topic
-  + every written section's ID and `section_hash`). Same hash → no call; different or
-  empty → redo. This complements the `Overwrite` reset in `new_analysis_state`
-  (same lesson as the T027 review).
 * `render_recommendations(recs, report)`: Markdown, one `###` heading per non-empty
   list, each item followed by the titles of its sections (escaped). For the UI (T030).
 * `graph.py`: the real node is the default; stale "T028" references now say T029.
 
+## Review fixes (PR #37)
+
+* The `report_hash` skip could never trigger: `run_analysis` -> `new_analysis_state`
+  resets `recommendations` to None, so the same report on the same thread called the
+  LLM again. Dropped the skip, `Recommendations.report_hash` and `state.report_hash()`.
+  Keeping only the old recommendations would also be inconsistent: the section
+  sentiments are reset and recomputed on every run too, so the recommendations should
+  follow the sentiments of that run. A test pins the behaviour (two runs, two calls).
+
 ## Tests
 
-`tests/test_recommendations_node.py` (22, fake LLM): four traceable lists + hash; prompt
+`tests/test_recommendations_node.py` (20, fake LLM): four traceable lists; prompt
 contents (IDs, titles, sentiments, overall, markers stripped, empty sections left out,
 escaping, clipping); unknown IDs / no-section items dropped and logged; titles mapped,
 IDs deduplicated; claimless sections not citable; one-line, capped, deduplicated text;
 per-list cap; malformed / None / nothing traceable / provider error / missing key;
-same report skipped, edited report and hashless result redone; checkpoint round trip;
+every run on the same thread calls the LLM (no stale skip); checkpoint round trip;
 LLM call traced under the node; Markdown rendering.
