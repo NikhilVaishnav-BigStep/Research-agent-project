@@ -195,7 +195,8 @@ class ChangeRequest(_Model):
     `section_ids` the sections it targets. `status`: `pending` while the update runs,
     `applied` (every target updated), `partial` (some kept their previous version),
     `failed` (none updated, or the request could not be classified) or `unsupported`.
-    `updated` / `kept` list the targets that were rewritten / left as they were.
+    `updated` / `kept` list the targets that were rewritten / left as they were. The flow
+    of each change type is in agents/research/change_flows.py (T019).
     """
 
     instruction: str = Field(min_length=1)
@@ -206,6 +207,17 @@ class ChangeRequest(_Model):
     status: ChangeStatus = "pending"
     updated: list[str] = Field(default_factory=list)
     kept: list[str] = Field(default_factory=list)
+    replaced_sources: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="replace_sources (T019): per target section, the weak source IDs it no longer uses.",
+    )
+    base_claims: dict[str, list[Claim]] = Field(
+        default_factory=dict,
+        description=(
+            "Append flows (T019): each target's claims before the change, which stay. Set only"
+            " on the update subgraph's copy; empty in `changes`."
+        ),
+    )
 
 
 class ErrorRecord(_Model):

@@ -135,7 +135,7 @@ class RouterLLM:
         return RunnableLambda(run, name="fake_router_llm")
 
 
-def classified(change_type="expand_section", *numbers, subtopic="", reason="as asked"):
+def classified(change_type="replace_sources", *numbers, subtopic="", reason="as asked"):
     return ChangeClassification(change_type=change_type, section_numbers=list(numbers), subtopic=subtopic, reason=reason)
 
 
@@ -170,7 +170,7 @@ def claims(state, sid):
 def test_update_changes_only_the_target_section_and_bumps_version():
     """Done when: other sections are unchanged after an update; version increments."""
     web = FakeWeb()
-    graph, before = finished_run(RouterLLM(classified("expand_section", 2)), web=web)
+    graph, before = finished_run(RouterLLM(classified("replace_sources", 2)), web=web)
     web.queries.clear()
     web.reads.clear()
 
@@ -190,7 +190,7 @@ def test_update_changes_only_the_target_section_and_bumps_version():
     assert web.reads and set(web.reads) <= market_urls
 
     change = latest_change(after)
-    assert (change.change_type, change.section_ids, change.status) == ("expand_section", ["market"], "applied")
+    assert (change.change_type, change.section_ids, change.status) == ("replace_sources", ["market"], "applied")
     assert (change.updated, change.kept) == (["market"], [])
     assert after["pending_change"] is None
     report = compile_report(after)
@@ -207,7 +207,7 @@ def test_new_sources_continue_the_numbering():
 
 
 def test_several_target_sections_count_as_one_version():
-    graph, before = finished_run(RouterLLM(classified("expand_section", 1, 3)))
+    graph, before = finished_run(RouterLLM(classified("replace_sources", 1, 3)))
     after = submit_feedback(graph, "t1", "Expand the background and policy sections")
     assert latest_change(after).updated == ["background", "policy"]
     assert after["sections"]["market"] == before["sections"]["market"]
@@ -217,7 +217,7 @@ def test_several_target_sections_count_as_one_version():
 
 
 def test_explicit_section_id_sets_the_target():
-    llm = RouterLLM(classified("expand_section", 1))  # the LLM's pick is overridden
+    llm = RouterLLM(classified("replace_sources", 1))  # the LLM's pick is overridden
     graph, before = finished_run(llm)
     after = submit_feedback(graph, "t1", "More detail here, please", section_id="policy")
     assert latest_change(after).section_ids == ["policy"]
@@ -238,8 +238,8 @@ def test_add_subtopic_keeps_the_subtopic_for_the_change_flow():
     [
         (classified("unsupported", reason="tone change"), "unsupported", "tone change"),
         (None, "failed", "LLM returned no structured classification"),
-        (classified("expand_section", 9), "failed", "LLM named unknown section number(s) [9]"),
-        (classified("expand_section"), "failed", "no target section found"),
+        (classified("replace_sources", 9), "failed", "LLM named unknown section number(s) [9]"),
+        (classified("replace_sources"), "failed", "no target section found"),
     ],
 )
 def test_request_that_cannot_be_applied_changes_nothing(output, status, reason):
@@ -253,7 +253,7 @@ def test_request_that_cannot_be_applied_changes_nothing(output, status, reason):
 
 
 def test_unknown_explicit_section_fails():
-    graph, before = finished_run(RouterLLM(classified("expand_section", 1)))
+    graph, before = finished_run(RouterLLM(classified("replace_sources", 1)))
     after = submit_feedback(graph, "t1", "Expand it", section_id="nope")
     assert (latest_change(after).status, latest_change(after).reason) == ("failed", "unknown section 'nope'")
     assert after["sections"] == before["sections"]
@@ -261,7 +261,7 @@ def test_unknown_explicit_section_fails():
 
 def test_failed_update_keeps_the_previous_version():
     writer = Writer()
-    graph, before = finished_run(RouterLLM(classified("expand_section", 2), classified("expand_section", 1, 2)), writer=writer)
+    graph, before = finished_run(RouterLLM(classified("replace_sources", 2), classified("replace_sources", 1, 2)), writer=writer)
     writer.fail = {"market"}
     after = submit_feedback(graph, "t1", "Make section 2 more detailed")
     assert after["sections"]["market"] == before["sections"]["market"]
@@ -269,7 +269,7 @@ def test_failed_update_keeps_the_previous_version():
     assert after["version"] == before["version"]
     change = latest_change(after)
     assert (change.status, change.updated, change.kept) == ("failed", [], ["market"])
-    assert "[market] update gave no verified text; kept the previous version" in [e.message for e in after["errors"]]
+    assert "[market] the change gave no new verified text; kept the previous version" in [e.message for e in after["errors"]]
 
     partial = submit_feedback(graph, "t1", "Expand sections 1 and 2")
     assert (latest_change(partial).status, latest_change(partial).updated) == ("partial", ["background"])
@@ -280,7 +280,7 @@ def test_other_incomplete_sections_are_not_retried_during_an_update():
     """Policy found too few sources in the first run; an update of Market must not
     re-search it (a normal re-run would)."""
     web = FakeWeb(short={"policy", "subsidies"})
-    graph, before = finished_run(RouterLLM(classified("expand_section", 2)), web=web)
+    graph, before = finished_run(RouterLLM(classified("replace_sources", 2)), web=web)
     assert len(before["section_sources"]["policy"].source_ids) < 3
     web.queries.clear()
     after = submit_feedback(graph, "t1", "Make section 2 more detailed")
@@ -292,7 +292,7 @@ def test_other_incomplete_sections_are_not_retried_during_an_update():
 
 
 def test_several_feedback_entries_are_handled_in_order():
-    graph, before = finished_run(RouterLLM(classified("expand_section", 1), classified("unsupported")))
+    graph, before = finished_run(RouterLLM(classified("replace_sources", 1), classified("unsupported")))
     after = graph.invoke(
         {"feedback": [Feedback(instruction="Expand section 1"), Feedback(instruction="Be funnier")]},
         thread_config("t1"),
@@ -312,7 +312,7 @@ def test_feedback_needs_a_finished_run():
 
 
 def test_router_provider_error_leaves_the_feedback_for_a_retry():
-    graph, before = finished_run(RouterLLM(ConnectionError("provider down"), classified("expand_section", 2)))
+    graph, before = finished_run(RouterLLM(ConnectionError("provider down"), classified("replace_sources", 2)))
     with pytest.raises(ConnectionError):
         submit_feedback(graph, "t1", "Make section 2 more detailed")
     state = graph.get_state(thread_config("t1")).values
@@ -324,7 +324,7 @@ def test_router_provider_error_leaves_the_feedback_for_a_retry():
 
 def test_update_failing_midway_resumes_from_the_pending_change():
     writer = Writer()
-    graph, before = finished_run(RouterLLM(classified("expand_section", 2)), writer=writer)
+    graph, before = finished_run(RouterLLM(classified("replace_sources", 2)), writer=writer)
     writer.down = True
     with pytest.raises(ConnectionError):
         submit_feedback(graph, "t1", "Make section 2 more detailed")
@@ -341,7 +341,7 @@ def test_update_failing_midway_resumes_from_the_pending_change():
 
 def test_new_run_on_a_thread_with_unhandled_feedback_plans_afresh():
     """Review: a new research run must plan, not handle the old report's feedback."""
-    llm = RouterLLM(ConnectionError("provider down"), classified("expand_section", 1))
+    llm = RouterLLM(ConnectionError("provider down"), classified("replace_sources", 1))
     graph, _ = finished_run(llm)
     with pytest.raises(ConnectionError):
         submit_feedback(graph, "t1", "Make section 2 more detailed")
@@ -365,7 +365,7 @@ def test_works_without_a_checkpointer():
         "reader": make_reader_node(FakeWeb().read),
         "writer": Writer(),
         "verify": stubs.verify,
-        "route_feedback": make_feedback_router(RouterLLM(classified("expand_section", 2))),
+        "route_feedback": make_feedback_router(RouterLLM(classified("replace_sources", 2))),
     }
     graph = build_research_graph(nodes)
     state = graph.invoke(new_research_state(TOPIC))
@@ -375,7 +375,7 @@ def test_works_without_a_checkpointer():
 
 
 def test_change_requests_survive_the_checkpoint():
-    graph, _ = finished_run(RouterLLM(classified("expand_section", 2)))
+    graph, _ = finished_run(RouterLLM(classified("replace_sources", 2)))
     submit_feedback(graph, "t1", "Make section 2 more detailed")
     saved = graph.get_state(thread_config("t1")).values
     assert isinstance(saved["changes"][0], ChangeRequest)
@@ -398,7 +398,7 @@ def test_prompt_numbers_sections_in_report_order_and_escapes_input():
 
 
 def test_router_sees_the_report_sections():
-    llm = RouterLLM(classified("expand_section", 3))
+    llm = RouterLLM(classified("replace_sources", 3))
     graph, _ = finished_run(llm)
     submit_feedback(graph, "t1", "Expand the policy section")
     (prompt,) = llm.prompts

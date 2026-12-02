@@ -31,6 +31,12 @@ results are added to the ones already found, so their IDs stay the same. To
 search a complete section again, delete its entry
 (`{"section_sources": {id: None}}`).
 
+Change flows (T019): when the state's `pending_change` targets a section (the
+section-level update subgraph sets it, agents/research/feedback.py), that section is
+searched with the flow's queries instead (`change_flows.flow_queries`): add_subtopic
+and expand_section add to the sources it already has (new finds listed first); replace_sources searches it
+afresh and skips the weak sources being replaced and pages on low-trust sites.
+
 A query whose providers all fail (`SearchError`) is logged to `errors` and the
 run continues. Missing search configuration (`ConfigError`) and bugs propagate.
 """
@@ -40,6 +46,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from agents.research import change_flows
 from agents.research.state import ErrorRecord, OutlineSection, ResearchState, SectionSources
 from core.models import Source, normalize_url
 from tools import search as search_tool
@@ -63,7 +70,7 @@ def _clean(text: str) -> str:
     return " ".join(text.split())
 
 
-def _truncate(query: str, limit: int = MAX_QUERY_CHARS) -> str:
+def truncate_query(query: str, limit: int = MAX_QUERY_CHARS) -> str:
     """Cut at a word boundary so the query stays under `limit` characters."""
     if len(query) <= limit:
         return query
@@ -71,7 +78,7 @@ def _truncate(query: str, limit: int = MAX_QUERY_CHARS) -> str:
     return cut.rsplit(" ", 1)[0] if " " in cut else cut
 
 
-def _with_topic(topic: str, text: str) -> str:
+def with_topic(topic: str, text: str) -> str:
     """Prefix `text` with the topic unless it already mentions it."""
     return text if topic.casefold() in text.casefold() else f"{topic} {text}"
 
@@ -88,7 +95,7 @@ def query_candidates(topic: str, section: OutlineSection) -> list[str]:
         text = _clean(raw)
         if not text:
             continue
-        query = _truncate(_with_topic(topic, text))
+        query = truncate_query(with_topic(topic, text))
         key = query.casefold()
         if key not in seen:
             seen.add(key)
@@ -122,6 +129,60 @@ class SourceRegistry:
         return source_id
 
 
+def _search_for_change(
+    topic: str,
+    section: OutlineSection,
+    previous: SectionSources | None,
+    change: Any,
+    known: dict[str, Source],
+    registry: SourceRegistry,
+    run_query: Callable[[str, str], list[SearchResult]],
+    errors: list[ErrorRecord],
+    *,
+    queries_per_section: int,
+    min_sources: int,
+    max_queries: int,
+) -> SectionSources:
+    """Search one section for a change flow (T019, see agents/research/change_flows.py).
+
+    Append flows run every flow query (up to `max_queries`) and add the hits to the
+    section's sources, new finds first. replace_sources starts from nothing, skips the excluded sources
+    and low-trust pages without registering them, and stops like a normal search once
+    it has `min_sources`.
+    """
+    replace = change.change_type == change_flows.REPLACE_TYPE
+    excluded_urls = {
+        normalize_url(str(known[sid].url))
+        for sid in change_flows.excluded_sources(change, section.id)
+        if sid in known
+    }
+    source_ids = [] if replace or previous is None else list(previous.source_ids)
+    queries_run = [] if replace or previous is None else list(previous.queries)
+    before = len(source_ids)
+    queries = change_flows.flow_queries(topic, section, change, queries_run)[:max_queries]
+    for ran, query in enumerate(queries):
+        if replace and ran >= queries_per_section and len(source_ids) >= min_sources:
+            break
+        queries_run.append(query)
+        for result in run_query(section.id, query):
+            url = str(result.url)
+            if replace and (normalize_url(url) in excluded_urls or change_flows.is_low_trust_url(url)):
+                continue
+            source_id = registry.add(result)
+            if source_id not in source_ids:
+                source_ids.append(source_id)
+    added = len(source_ids) - before
+    if not replace:
+        # The change's new finds first, so the writer (which takes the first few) sees them.
+        source_ids = source_ids[before:] + source_ids[:before]
+    if replace and len(source_ids) < min_sources:
+        message = f"[{section.id}] found {len(source_ids)} of {min_sources} replacement sources"
+        errors.append(ErrorRecord(node=NODE_NAME, message=message))
+    elif not replace and added == 0:
+        errors.append(ErrorRecord(node=NODE_NAME, message=f"[{section.id}] the change found no new sources"))
+    return SectionSources(queries=queries_run, source_ids=source_ids)
+
+
 def _web_search(query: str, k: int) -> list[SearchResult]:
     """Default search: the configured provider chain. Looked up at call time so
     tests can replace it."""
@@ -152,12 +213,28 @@ def make_search_node(
             return {}
         run = search_fn or _web_search
         existing = state.get("section_sources") or {}
-        registry = SourceRegistry(state.get("sources") or {})
+        known = state.get("sources") or {}
+        registry = SourceRegistry(known)
         section_sources: dict[str, SectionSources] = {}
         errors: list[ErrorRecord] = []
+        change = state.get("pending_change")
+
+        def run_query(section_id: str, query: str) -> list[SearchResult]:
+            try:
+                return run(query, results_per_query)
+            except SearchError as exc:
+                logger.warning("Search failed for section %r, query %r: %s", section_id, query, exc)
+                errors.append(ErrorRecord(node=NODE_NAME, message=f"[{section_id}] {exc}"))
+                return []
 
         for section in outline.sections:
             previous = existing.get(section.id)
+            if change_flows.targets_section(change, section.id):
+                section_sources[section.id] = _search_for_change(
+                    outline.topic, section, previous, change, known, registry, run_query, errors,
+                    queries_per_section=queries_per_section, min_sources=min_sources, max_queries=max_queries,
+                )
+                continue
             if previous is not None and len(previous.source_ids) >= min_sources:
                 continue  # done
             # Retrying an incomplete section keeps what it already found (stable IDs).
