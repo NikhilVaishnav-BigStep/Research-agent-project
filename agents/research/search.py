@@ -70,7 +70,7 @@ def _clean(text: str) -> str:
     return " ".join(text.split())
 
 
-def _truncate(query: str, limit: int = MAX_QUERY_CHARS) -> str:
+def truncate_query(query: str, limit: int = MAX_QUERY_CHARS) -> str:
     """Cut at a word boundary so the query stays under `limit` characters."""
     if len(query) <= limit:
         return query
@@ -78,7 +78,7 @@ def _truncate(query: str, limit: int = MAX_QUERY_CHARS) -> str:
     return cut.rsplit(" ", 1)[0] if " " in cut else cut
 
 
-def _with_topic(topic: str, text: str) -> str:
+def with_topic(topic: str, text: str) -> str:
     """Prefix `text` with the topic unless it already mentions it."""
     return text if topic.casefold() in text.casefold() else f"{topic} {text}"
 
@@ -95,7 +95,7 @@ def query_candidates(topic: str, section: OutlineSection) -> list[str]:
         text = _clean(raw)
         if not text:
             continue
-        query = _truncate(_with_topic(topic, text))
+        query = truncate_query(with_topic(topic, text))
         key = query.casefold()
         if key not in seen:
             seen.add(key)

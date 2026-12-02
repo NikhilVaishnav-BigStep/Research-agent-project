@@ -49,6 +49,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `CHAT_DB`           | `data/chat.sqlite`        | SQLite file with each chat session's history (relative to project root) |
 | `CHAT_HISTORY_TURNS`| `4`                       | Earlier turns used to rewrite a follow-up into a standalone question (0–20) |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
+| `LOW_TRUST_DOMAINS` | `reddit.com,quora.com,...` (forums and social sites) | Sites a "replace the weak sources" change treats as weak and doesn't use as replacements (comma-separated; covers subdomains) |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
 | `TAVILY_API_KEY`    | –                         | Tavily key; Tavily is skipped when empty     |

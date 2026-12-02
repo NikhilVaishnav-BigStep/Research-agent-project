@@ -89,6 +89,15 @@ class Settings(BaseSettings):
     # --- Web search ---
     # Providers tried in order; the next one is used when one fails or returns nothing.
     # In .env: comma-separated, e.g. SEARCH_PROVIDERS=tavily,ddgs
+    # Sites where anyone can post. A "replace the weak sources" change (T019) treats the
+    # report's sources on them as weak and doesn't use them as replacements.
+    # In .env: comma-separated domains; a domain also covers its subdomains.
+    low_trust_domains: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "reddit.com", "quora.com", "pinterest.com", "facebook.com", "instagram.com",
+            "x.com", "twitter.com", "tiktok.com", "youtube.com", "fandom.com", "answers.com",
+        ]
+    )
     search_providers: Annotated[list[SearchProviderName], NoDecode] = Field(
         default_factory=lambda: ["tavily", "ddgs"], min_length=1
     )
@@ -128,6 +137,13 @@ class Settings(BaseSettings):
         pattern=r"^https?://\S+$",
         description="Base URL of the ResearchPilot API (api/main.py) that the UI calls.",
     )
+
+    @field_validator("low_trust_domains", mode="before")
+    @classmethod
+    def _split_domains(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [d.strip().lower().removeprefix("www.") for d in value.split(",") if d.strip()]
+        return value
 
     @field_validator("search_providers", mode="before")
     @classmethod

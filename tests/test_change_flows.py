@@ -264,33 +264,53 @@ def test_add_subtopic_without_a_subtopic_is_not_searched_or_written():
     assert after["sections"] == before["sections"]
 
 
-@pytest.mark.parametrize("extension", [None, "good"], ids=["nothing-added", "paragraph-added"])
-def test_unverified_target_never_passes_its_claims_as_kept(extension):
-    """Review: a target left DRAFTED (its verify call failed) must not have its
-    unchecked claims trusted by an append flow."""
-    writer = WriterLLM()
-    graph, before = sample_report(RouterLLM(classified("expand_section", 2)), writer=writer)
+def test_unverified_target_gets_a_fresh_draft_not_an_extension():
+    """Review (#42): a target left DRAFTED (its verify call failed) must not have its
+    unchecked claims trusted, nor be replaced by an extension alone: it is written
+    afresh by the normal writer path and verified in full."""
+    writer, verifier = WriterLLM(), VerifyLLM()
+    graph, before = sample_report(RouterLLM(classified("expand_section", 2)), writer=writer, verifier=verifier)
     unchecked = Claim(text=f"Market {BAD} invented stat [S7].", source_ids=["S7"])
     market = before["sections"]["market"].model_copy(update={"claims": [unchecked], "status": SectionStatus.DRAFTED})
     graph.update_state(thread_config("t1"), {"sections": {"market": market}})
-    if extension:
-        writer.extends = {
-            "Market": lambda p: ExtendDraft(paragraphs=[f"Checked fact [{re.search(r'<source id=.(S[0-9]+)', p).group(1)}]."])
-        }
+    writer.calls.clear()
+    verifier.asked.clear()
 
     after = submit_feedback(graph, "t1", "Make section 2 more detailed")
 
+    assert [kind for kind, _, _ in writer.calls] == ["draft"]  # write_section, not extend_section
+    assert texts(after, "market") == [f"Market basics [{after['sections']['market'].claims[0].source_ids[0]}]."]
+    assert after["sections"]["market"].status == SectionStatus.VERIFIED
+    assert verifier.asked == [("Market", ["Market basics."])]  # the whole new draft is checked
     report_text = " ".join(c.text for s in compile_report(after).sections for c in s.claims)
     assert BAD not in report_text
-    (_, _, prompt) = writer.calls[-1]
-    assert "<kept>\n- (none)\n</kept>" in prompt  # the drafted claim was not offered as kept
-    if extension:
-        assert texts(after, "market")[0].startswith("Checked fact [S")
-        assert after["sections"]["market"].status == SectionStatus.VERIFIED
-        assert latest_change(after).status == "applied"
-    else:
-        assert after["sections"]["market"] == market  # unchanged, still unverified
-        assert latest_change(after).status == "failed"
+    assert latest_change(after).status == "applied"
+    notes = [e.message for e in after["errors"]]
+    assert "[market] the section wasn't verified, so it is written afresh instead of extended" in notes
+
+
+def test_replace_with_no_weak_source_says_so():
+    """Review (#42): when no source is weak, all are replaced, and the user is told."""
+    graph, before = sample_report(RouterLLM(classified("replace_sources", 1)))
+    cited = before["sections"]["background"].source_ids
+    after = submit_feedback(graph, "t1", "Replace the weak sources in section 1")
+    assert latest_change(after).replaced_sources == {"background": list(cited)}
+    assert "[background] no weak sources found; replacing all its sources" in [e.message for e in after["errors"]]
+    assert not set(cited) & set(after["sections"]["background"].source_ids)
+
+
+def test_low_trust_domains_come_from_settings(monkeypatch):
+    from agents.research.change_flows import is_low_trust_url
+    from core.config import get_settings
+
+    assert is_low_trust_url("https://old.reddit.com/r/x")
+    assert not is_low_trust_url("https://someone.medium.com/post")  # blogs can be primary sources
+    monkeypatch.setenv("LOW_TRUST_DOMAINS", "Medium.com, www.example.org")
+    get_settings.cache_clear()
+    assert is_low_trust_url("https://someone.medium.com/post")
+    assert is_low_trust_url("https://example.org/a")
+    assert not is_low_trust_url("https://old.reddit.com/r/x")
+    assert is_low_trust_url("https://x.test/a", domains=["x.test"])
 
 
 def test_provider_error_in_an_append_flow_resumes_from_the_pending_change():

@@ -35,18 +35,11 @@ from agents.research.state import (
     ResearchState,
     new_research_state,
 )
+from core.config import get_settings
 from core.models import Claim, Section, SectionStatus, Source
 
 APPEND_TYPES: frozenset[str] = frozenset({"add_subtopic", "expand_section"})
 REPLACE_TYPE = "replace_sources"
-# Sites where anyone can post: treated as weak sources, and not used as replacements.
-LOW_TRUST_DOMAINS: frozenset[str] = frozenset(
-    {
-        "reddit.com", "quora.com", "medium.com", "blogspot.com", "wordpress.com", "tumblr.com",
-        "pinterest.com", "facebook.com", "instagram.com", "x.com", "twitter.com", "tiktok.com",
-        "youtube.com", "fandom.com", "answers.com", "stackexchange.com", "substack.com",
-    }
-)
 THIN_TEXT_CHARS = 500  # a source whose stored page text is shorter than this is weak
 EXPAND_QUERY_SUFFIXES: tuple[str, ...] = ("in depth analysis", "statistics and data")
 
@@ -54,49 +47,62 @@ EXPAND_QUERY_SUFFIXES: tuple[str, ...] = ("in depth analysis", "statistics and d
 # --- which sources are weak ---------------------------------------------------------------
 
 
-def is_low_trust_url(url: str) -> bool:
-    """True for a page on a LOW_TRUST_DOMAINS site (or one of its subdomains)."""
+def is_low_trust_url(url: str, domains: Iterable[str] | None = None) -> bool:
+    """True for a page on a low-trust site (or one of its subdomains). The sites are
+    `LOW_TRUST_DOMAINS` from settings unless `domains` is given."""
+    if domains is None:
+        domains = get_settings().low_trust_domains
     host = (urlsplit(url).hostname or "").lower()
-    return any(host == d or host.endswith("." + d) for d in LOW_TRUST_DOMAINS)
+    return any(host == d or host.endswith("." + d) for d in domains)
 
 
 def is_low_trust(source: Source) -> bool:
     return is_low_trust_url(str(source.url))
 
 
-def weak_sources(state: ResearchState, section_id: str) -> list[str]:
-    """The sources a section cites that count as weak, in citation order.
-
-    Weak: on a low-trust site (`LOW_TRUST_DOMAINS`), stored page text shorter than
-    THIN_TEXT_CHARS, or found unsupported by verify for some claim of this section. If
-    none of the cited sources is weak by these rules, all of them are: the user asked
-    for them to be replaced. Sources verify found unsupported for this section that it
-    no longer cites (their claims were dropped) are added too, so a re-search can't
-    bring them back.
-    """
-    section = (state.get("sections") or {}).get(section_id)
-    if section is None:
-        return []
-    sources = state.get("sources") or {}
+def _unsupported(state: ResearchState, section_id: str) -> set[str]:
+    """Sources verify found unsupported for some claim of the section, in any round."""
     verification = (state.get("verification") or {}).get(section_id)
-    unsupported = {
+    return {
         check.source_id
         for claim in (verification.claims if verification else [])
         for check in claim.checks
         if not check.supported
     }
-    cited = section.source_ids
-    weak = [
+
+
+def weak_by_rules(state: ResearchState, section_id: str) -> list[str]:
+    """The cited sources that are weak by the rules, in citation order: on a low-trust
+    site (the `LOW_TRUST_DOMAINS` setting), page text shorter than THIN_TEXT_CHARS, or
+    found unsupported by verify for this section."""
+    section = (state.get("sections") or {}).get(section_id)
+    if section is None:
+        return []
+    sources = state.get("sources") or {}
+    unsupported = _unsupported(state, section_id)
+    return [
         sid
-        for sid in cited
+        for sid in section.source_ids
         if sid in unsupported
         or sid not in sources
         or is_low_trust(sources[sid])
         or len(sources[sid].content.strip()) < THIN_TEXT_CHARS
     ]
-    weak = weak or list(cited)
-    rejected_earlier = [sid for sid in sorted(unsupported) if sid not in weak]
-    return weak + rejected_earlier
+
+
+def weak_sources(state: ResearchState, section_id: str) -> list[str]:
+    """The sources a replace_sources change drops from a section, in citation order.
+
+    The cited sources that are weak by the rules (`weak_by_rules`); if none is, all the
+    cited sources (the user asked for them to be replaced; the change record says so).
+    Plus the sources verify rejected earlier that the section no longer cites, so a
+    re-search can't bring them back.
+    """
+    section = (state.get("sections") or {}).get(section_id)
+    if section is None:
+        return []
+    weak = weak_by_rules(state, section_id) or list(section.source_ids)
+    return weak + [sid for sid in sorted(_unsupported(state, section_id)) if sid not in weak]
 
 
 # --- what a flow searches ------------------------------------------------------------------
@@ -113,16 +119,16 @@ def flow_queries(topic: str, entry: OutlineSection, change: ChangeRequest, ran: 
     expand_section: the section's query candidates not run yet, then depth queries.
     replace_sources: the section's query candidates (searched afresh, weak ones excluded).
     """
-    from agents.research.search import _truncate, _with_topic, query_candidates  # no import cycle
+    from agents.research.search import query_candidates, truncate_query, with_topic  # lazy: no import cycle
 
     topic = _clean(topic)
     done = {q.casefold() for q in ran}
     if change.change_type == "add_subtopic":
         subtopic = _clean(change.subtopic)
         texts = [subtopic, f"{entry.title} {subtopic}"] if subtopic else []
-        candidates = [_truncate(_with_topic(topic, t)) for t in texts]
+        candidates = [truncate_query(with_topic(topic, t)) for t in texts]
     elif change.change_type == "expand_section":
-        extra = [_truncate(_with_topic(topic, f"{entry.title} {s}")) for s in EXPAND_QUERY_SUFFIXES]
+        extra = [truncate_query(with_topic(topic, f"{entry.title} {s}")) for s in EXPAND_QUERY_SUFFIXES]
         candidates = [*query_candidates(topic, entry), *extra]
     else:
         candidates = query_candidates(topic, entry)
@@ -186,15 +192,22 @@ def with_subtopic(entry: OutlineSection, subtopic: str) -> OutlineSection:
 
 def prepare_change(
     state: ResearchState, change: ChangeRequest, targets: Sequence[str]
-) -> tuple[ChangeRequest, ResearchState]:
-    """The change as the subgraph sees it, and the sub-state holding only `targets`.
+) -> tuple[ChangeRequest, ResearchState, list[str]]:
+    """The change as the subgraph sees it, the sub-state holding only `targets`, and
+    notes for the user (`[<section id>] ...`).
 
     Every flow: the targets' outline entries (add_subtopic: with the subtopic), all the
     report's sources (so new sources continue the `S<n>` numbering), and the change in
-    `pending_change`. Append flows keep each `VERIFIED` target's claims, status and found
-    sources (`base_claims` records the claims; any other target starts empty); replace_sources and unsupported types reset the
-    targets to planned with nothing found, and replace_sources records the weak sources
-    to exclude (`replaced_sources`).
+    `pending_change`.
+
+    * Append flows: a `VERIFIED` target keeps its claims, status and found sources, and
+      `base_claims` records the claims, so the writer appends to them and verify trusts
+      them. Any other target (e.g. its verify call failed) is reset to planned and not
+      in `base_claims`, so it gets a normal first draft: unchecked claims are never
+      kept, and no draft is replaced by an extension alone.
+    * replace_sources (and other types): every target is reset to planned with nothing
+      found; replace_sources records the sources to exclude (`replaced_sources`), with a
+      note when no source was weak and all of them are replaced.
     """
     outline = state["outline"]
     entries = {entry.id: entry for entry in outline.sections}
@@ -210,21 +223,29 @@ def prepare_change(
         # Only verified claims are kept (and trusted by verify). A target that isn't
         # VERIFIED (e.g. its verify call failed) starts from nothing, so no unchecked
         # claim can pass as kept.
-        sections = {
-            sid: state["sections"][sid]
-            if state["sections"][sid].status == SectionStatus.VERIFIED
-            else entries[sid].to_section()
-            for sid in targets
+        verified = [sid for sid in targets if state["sections"][sid].status == SectionStatus.VERIFIED]
+        sub["sections"] = {
+            sid: state["sections"][sid] if sid in verified else entries[sid].to_section() for sid in targets
         }
-        sub["sections"] = sections
-        sub["section_sources"] = {sid: found[sid] for sid in targets if sid in found}
-        change = change.model_copy(update={"base_claims": {sid: list(s.claims) for sid, s in sections.items()}})
+        sub["section_sources"] = {sid: found[sid] for sid in verified if sid in found}
+        change = change.model_copy(update={"base_claims": {sid: list(state["sections"][sid].claims) for sid in verified}})
+        notes = [
+            f"[{sid}] the section wasn't verified, so it is written afresh instead of extended"
+            for sid in targets
+            if sid not in verified
+        ]
     else:
         sub["sections"] = {sid: entries[sid].to_section() for sid in targets}
+        notes = []
         if change.change_type == REPLACE_TYPE:
             change = change.model_copy(update={"replaced_sources": {sid: weak_sources(state, sid) for sid in targets}})
+            notes = [
+                f"[{sid}] no weak sources found; replacing all its sources"
+                for sid in targets
+                if state["sections"][sid].source_ids and not weak_by_rules(state, sid)
+            ]
     sub["pending_change"] = change
-    return change, sub
+    return change, sub, notes
 
 
 def updated_outline(state: ResearchState, change: ChangeRequest, updated: Sequence[str]) -> Outline | None:

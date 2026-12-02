@@ -279,9 +279,10 @@ def make_update_node(subgraph: Any):
         known = {entry.id for entry in outline.sections} if outline else set()
         targets = [sid for sid in change.section_ids if sid in known and sid in state["sections"]]
 
-        prepared, sub = change_flows.prepare_change(state, change, targets) if targets else (change, None)
+        prepared, sub, notes = change_flows.prepare_change(state, change, targets) if targets else (change, None, [])
         result = subgraph.invoke(sub, config) if sub is not None else None
-        errors: list[ErrorRecord] = list(result["errors"]) if result else []
+        errors = [ErrorRecord(node=UPDATE_NODE, message=note) for note in notes]
+        errors += list(result["errors"]) if result else []
         update: dict[str, Any] = {"pending_change": None}
         updated: list[str] = []
         kept = [sid for sid in change.section_ids if sid not in targets]  # vanished since routing
