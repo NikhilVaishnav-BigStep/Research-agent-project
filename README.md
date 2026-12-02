@@ -1,6 +1,6 @@
 # ResearchPilot
 
-A multi-agent research and insights platform: give it a topic and it plans, searches, reads and writes a cited research report, then lets you steer it, analyse it and chat with it. See [docs/Project_Brief.md](docs/Project_Brief.md) for the full brief.
+A multi-agent research and insights platform: give it a topic and it plans, searches, reads and writes a cited research report, then lets you steer it, analyse it and chat with it. See [docs/Project_Brief.md](docs/Project_Brief.md) for the full brief and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the agent graphs, state design and key decisions.
 
 ## Project layout
 
@@ -14,7 +14,7 @@ A multi-agent research and insights platform: give it a topic and it plans, sear
 | `ui/`     | Streamlit UI: research, report, analysis, chat and evaluation pages   |
 | `eval/`   | Evaluation: test topics, metrics, version comparison                  |
 | `tests/`  | Unit tests                                                            |
-| `docs/`   | Project documentation                                                 |
+| `docs/`   | Project documentation: [architecture](docs/ARCHITECTURE.md), per-ticket plans in `docs/plan/` |
 
 ## Setup
 
