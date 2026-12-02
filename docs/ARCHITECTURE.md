@@ -7,20 +7,25 @@ section; per-ticket implementation notes live in [`docs/plan/`](plan/).
 ## System overview
 
 ```
-            Streamlit UI (ui/)  ──HTTP──▶  FastAPI (api/)
-                                               │
-          ┌────────────────────────────────────┼──────────────────────────┐
-          ▼                                    ▼                          ▼
-  Research graph                     Analysis graph               Knowledge base + chat
-  agents/research/                   agents/analysis/             kb/
-  topic → cited Report               Report → sentiment + recs    Report → chunks → answers
-  (pauses for the user)              (runs straight through)
-          │                                    ▲
-          └──── compile_report(state) ─────────┘   one finished, verified Report
-                                                   is the only hand-off
+  Streamlit UI (ui/) ──HTTP──▶ FastAPI (api/)
+                                    │
+                 ┌──────────────────┴───────────────────┐
+                 │ /research/...                        │ /kb/{id}/ingest, /chat/{id}
+                 ▼                                      ▼
+  Research graph (agents/research/)        Knowledge base + chat (kb/)
+  topic → cited Report                     Report → chunks → grounded answers
+  (pauses for the user)
+                 │
+                 │ compile_report(state): one finished, verified Report
+                 ▼ is the only hand-off
+  Analysis graph (agents/analysis/)
+  Report → sentiment + recommendations, runs straight through
+  (called in-process with run_analysis() for now; API route and UI page in T030)
 
-  All three are traced in LangSmith (core/tracing.py: module, version, topic, thread_id)
-  and scored by eval/.
+  Research, analysis and chat runs are tagged for LangSmith (core/tracing.py: module,
+  version, topic, thread_id).
+  eval/ scores research reports (citation validity, groundedness, coverage, structure)
+  and system metrics (latency, tokens, cost, tool calls).
 ```
 
 Shared foundations in `core/`: settings (`config.py`), the `Source` / `Claim` / `Section` /
@@ -48,7 +53,9 @@ search providers, citation parsing and Markdown rendering.
   justification. One more call gives the overall label over those results, made only
   once every section has one.
 * **recommendations** (`agents/analysis/recommendations.py`): one LLM call over the
-  whole report and its sentiments. Every item must cite real report section IDs; items
+  whole report and its sentiments. Each section's text is clipped to 2000 characters
+  (`MAX_SECTION_CHARS`), so the call stays within free-tier limits; for very long
+  sections the recommendations rest on the start of the section. Every item must cite real report section IDs; items
   that can't be traced are dropped and logged, and the graph checks the result again
   (`Recommendations.check_sections`).
 * The node list is a plain `NODE_ORDER` tuple, so a new step such as per-source
@@ -114,8 +121,14 @@ for the choice to be justified. We chose **a separate graph** for these reasons:
   the stored results are out of date until analysis runs again. That is the price of
   not re-analysing every draft. The UI must offer a re-run instead of updating
   silently.
-* **No shared checkpoint.** The research thread and the analysis thread are separate,
-  so linking them is the caller's job (for example, the same `thread_id`).
+* **No shared checkpoint.** Research and analysis keep separate checkpoints, so
+  linking an analysis to its research run is the caller's job. Use a **separate
+  checkpointer** (its own SQLite file, built with
+  `agents.analysis.state.checkpoint_serde()`) for analysis. Never run analysis on the
+  research checkpointer with the research `thread_id`: `run_config` puts `thread_id`
+  in `configurable`, which is the checkpoint key, so the analysis would overwrite the
+  research thread. To link the two in traces, put the research ID in the trace
+  metadata or give the analysis thread a derived ID (for example `<research id>:analysis`).
 
 **Alternatives we rejected:**
 
@@ -134,8 +147,11 @@ for the choice to be justified. We chose **a separate graph** for these reasons:
 * **Prompt safety:** report text is sent inside tags and escaped like the research
   prompts (`agents/research/prompting.py`), so report content can't act as
   instructions.
-* **Fail loudly, keep what works:** one section's failed sentiment is logged and
-  retried. The run fails if every section fails, if the recommendations answer is
-  malformed, or if nothing in it can be traced.
+* **Fail loudly, keep what works:** one section's failed sentiment is logged and that
+  section is left without one. There is no retry inside the run (the LLM SDKs already
+  retry 429s and 5xx); the next analysis run analyses it again, and until then the
+  overall sentiment is not computed, so it never describes part of the report. The run
+  fails if every section fails, if the recommendations answer is malformed, or if
+  nothing in it can be traced.
 * **Swappable providers:** both nodes use `core.llm.get_llm`, so the model follows
   `LLM_PROVIDER` like the rest of the system.
