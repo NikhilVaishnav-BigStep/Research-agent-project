@@ -22,6 +22,17 @@ claims; verify checks only the corrected ones. Each section gets at most MAX_REW
 one loop pass; a section whose first verify call failed can get its round on a later
 pass (see agents/research/rewrite.py).
 
+Feedback (T018, agents/research/feedback.py): a finished run takes change requests
+on the same thread. START routes to `route_feedback` instead of the planner when
+`feedback` has unhandled entries; the router classifies the request and finds its
+target sections, and `update_sections` re-runs search -> reader -> writer -> verify
+for those sections only (a subgraph on a sub-state), leaving the rest unchanged:
+
+    submit_feedback(graph, "run-1", "Make section 3 more detailed")
+
+The router is overridable like the main-path nodes (`nodes={"route_feedback": ...}`);
+the update subgraph uses the same search/reader/writer/verify nodes as the main path.
+
 With `outline_approval=True` (opt-in; it needs a checkpointer), the run pauses after
 the planner for outline approval (T017, see agents/research/approval.py) and
 resumes on the same thread_id:
@@ -40,6 +51,14 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from agents.research.approval import approve_outline
+from agents.research.feedback import (
+    ROUTER_NODE,
+    UPDATE_NODE,
+    build_update_subgraph,
+    make_update_node,
+    route_feedback,
+    route_start,
+)
 from agents.research.planner import PlannerError, planner
 from agents.research.reader import reader
 from agents.research.rewrite import NODE_NAME as REWRITE_GATE
@@ -64,7 +83,11 @@ DEFAULT_NODES: dict[str, NodeFn] = {
     "reader": reader,
     "writer": writer,
     "verify": verify,
+    ROUTER_NODE: route_feedback,
 }
+
+# Every node `nodes=` / `retry_policies=` may name: the main path plus the feedback router.
+OVERRIDABLE_NODES: tuple[str, ...] = (*NODE_ORDER, ROUTER_NODE)
 
 # The planner retries only on PlannerError (unusable LLM output). Provider errors
 # (rate limits, 5xx) are already retried with backoff by the provider SDK
@@ -77,9 +100,9 @@ DEFAULT_RETRY_POLICIES: dict[str, RetryPolicy] = {
 
 def _check_node_names(arg: str, mapping: Mapping[str, Any]) -> None:
     """Reject typos: an unknown key would otherwise be silently ignored."""
-    unknown = sorted(set(mapping) - set(NODE_ORDER))
+    unknown = sorted(set(mapping) - set(OVERRIDABLE_NODES))
     if unknown:
-        raise ValueError(f"{arg}: unknown node(s) {unknown}; expected some of {list(NODE_ORDER)}")
+        raise ValueError(f"{arg}: unknown node(s) {unknown}; expected some of {list(OVERRIDABLE_NODES)}")
 
 
 def build_research_graph(
@@ -92,14 +115,14 @@ def build_research_graph(
     """Compile the research graph.
 
     Args:
-        nodes: Overrides for any of NODE_ORDER; the rest use DEFAULT_NODES.
+        nodes: Overrides for any of OVERRIDABLE_NODES; the rest use DEFAULT_NODES.
         retry_policies: Per-node LangGraph retry policies, merged over DEFAULT_RETRY_POLICIES.
         checkpointer: LangGraph checkpointer (persistence; required for outline approval).
         outline_approval: Pause after the planner for the user to approve or edit
             the outline. Off by default: a checkpointer alone only adds persistence.
 
     Raises:
-        ValueError: `nodes` or `retry_policies` names a node not in NODE_ORDER, or
+        ValueError: `nodes` or `retry_policies` names a node not in OVERRIDABLE_NODES, or
             `outline_approval=True` without a checkpointer.
     """
     if outline_approval and checkpointer is None:
@@ -123,7 +146,18 @@ def build_research_graph(
     builder.add_node(REWRITE_GATE, request_rewrites, destinations=("writer", END))
     path.append(REWRITE_GATE)
 
-    builder.add_edge(START, path[0])
+    # Feedback on a finished report (T018): router -> section update -> router -> ... -> END.
+    update_graph = build_update_subgraph(resolved, retry_policies)
+    builder.add_node(
+        ROUTER_NODE,
+        resolved[ROUTER_NODE],
+        retry_policy=retry_policies.get(ROUTER_NODE),
+        destinations=(UPDATE_NODE, ROUTER_NODE, END),
+    )
+    builder.add_node(UPDATE_NODE, make_update_node(update_graph))
+    builder.add_edge(UPDATE_NODE, ROUTER_NODE)
+
+    builder.add_conditional_edges(START, route_start, {path[0]: path[0], ROUTER_NODE: ROUTER_NODE})
     for current, nxt in pairwise(path):
         builder.add_edge(current, nxt)
     return builder.compile(checkpointer=checkpointer)

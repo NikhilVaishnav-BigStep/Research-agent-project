@@ -27,6 +27,11 @@ Design:
   it yet. Merged by ID; a section with a request at the attempt limit is never sent
   back again, so the loop always ends (see agents/research/rewrite.py).
 * `feedback` and `errors` are append-only logs: nodes return only new entries.
+* `changes` (T018) is the append-only log of handled change requests, one
+  `ChangeRequest` per `feedback` entry, in order: how the feedback router classified
+  it, which sections it targeted and which were updated. `feedback` entries beyond
+  `len(changes)` are still to be handled. `pending_change` holds the request whose
+  section update is in progress (None otherwise). See agents/research/feedback.py.
 * `version` counts report content changes (section text, claims, sources). It uses
   the `add_version` reducer: a node returns the *increment* (normally `1`), never
   the new total, so two edits in the same step both count and none is lost to a
@@ -177,6 +182,30 @@ class Feedback(_Model):
     section_id: str | None = None
 
 
+ChangeType = Literal["add_subtopic", "expand_section", "replace_sources", "unsupported"]
+ChangeStatus = Literal["pending", "applied", "partial", "failed", "unsupported"]
+
+
+class ChangeRequest(_Model):
+    """How one `Feedback` entry was handled by the feedback router (T018).
+
+    `change_type` is one of the brief's change requests (or `unsupported`) and
+    `section_ids` the sections it targets. `status`: `pending` while the update runs,
+    `applied` (every target updated), `partial` (some kept their previous version),
+    `failed` (none updated, or the request could not be classified) or `unsupported`.
+    `updated` / `kept` list the targets that were rewritten / left as they were.
+    """
+
+    instruction: str = Field(min_length=1)
+    change_type: ChangeType = "unsupported"
+    section_ids: list[str] = Field(default_factory=list)
+    subtopic: str = Field(default="", description="The subtopic to add, for add_subtopic.")
+    reason: str = ""
+    status: ChangeStatus = "pending"
+    updated: list[str] = Field(default_factory=list)
+    kept: list[str] = Field(default_factory=list)
+
+
 class ErrorRecord(_Model):
     """A recoverable failure a node logged instead of crashing the run."""
 
@@ -216,6 +245,8 @@ class ResearchState(TypedDict):
     verification: Annotated[dict[str, SectionVerification], merge_by_id]
     rewrites: Annotated[dict[str, RewriteRequest], merge_by_id]
     feedback: Annotated[list[Feedback], append_items]
+    changes: Annotated[list[ChangeRequest], append_items]
+    pending_change: ChangeRequest | None
     version: Annotated[int, add_version]
     errors: Annotated[list[ErrorRecord], append_items]
 
@@ -227,6 +258,7 @@ CHECKPOINT_TYPES: tuple[tuple[str, str], ...] = (
     ("core.models", "Section"),
     ("core.models", "SectionStatus"),
     ("core.models", "Source"),
+    (__name__, "ChangeRequest"),
     (__name__, "CitationCheck"),
     (__name__, "ClaimVerification"),
     (__name__, "ErrorRecord"),
@@ -259,6 +291,8 @@ def new_research_state(topic: str) -> ResearchState:
         verification={},
         rewrites={},
         feedback=[],
+        changes=[],
+        pending_change=None,
         version=0,
         errors=[],
     )
