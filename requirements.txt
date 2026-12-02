@@ -1,4 +1,6 @@
 # Mirrors [project.dependencies] in pyproject.toml (uv.lock holds exact pins).
+# The optional `eval` dependency group (ragas, for eval/chatbot_metrics.py) is mirrored in
+# requirements-eval.txt: pip install -r requirements.txt -r requirements-eval.txt
 # chromadb requires onnxruntime, which has no CPython 3.15 wheels yet. uv skips it on 3.15
 # ([tool.uv] override in pyproject.toml; this project never uses it); with pip, use 3.11-3.14.
 chromadb>=1.5.9

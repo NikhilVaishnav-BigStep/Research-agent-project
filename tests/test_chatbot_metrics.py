@@ -21,6 +21,7 @@ from eval.chatbot_metrics import (
     ChatbotMetricsError,
     RagasNotInstalledError,
     ReferenceJudgement,
+    ReportTooLongError,
     SymmetricEmbeddings,
     build_reference_prompt,
     chatbot_metrics,
@@ -114,11 +115,40 @@ def test_reference_judge_input_is_clipped(caplog):
 
     text = report_text(make_report(*big))
 
-    assert len(text) <= MAX_REPORT_CHARS + 200  # plus the topic line
+    assert len(text) <= MAX_REPORT_CHARS  # topic line and separators included
     first = text.split("</section>")[0]
     assert len(first) < MAX_SECTION_CHARS + 100 and first.endswith("...\n")
     assert '<section title="Part 0">' in text and '<section title="Part 11">' not in text
     assert "chatbot_metrics.report_clipped" in caplog.text
+
+
+def test_clipping_counts_escaped_text_and_keeps_entities_whole():
+    report = make_report(section("Markup", ("a<b " * 2000 + "[S1].", ["S1"])))
+
+    body = report_text(report).split('<section title="Markup">\n')[1].removesuffix("\n</section>")
+
+    assert len(body) <= MAX_SECTION_CHARS and body.endswith("...")
+    assert body.removesuffix("...").endswith(("a&lt;b", "a", "a&lt;")) and "<" not in body
+
+
+def test_not_found_in_a_clipped_report_is_unknown_not_uncovered():
+    long_claim = ("Sales grew again in every region of the country this year [S1].", ["S1"])
+    big = make_report(*[section(f"Part {n}", *[long_claim] * 80) for n in range(12)])
+
+    with pytest.raises(ReportTooLongError):
+        reference_answer(FakeLLM(references=[NOT_COVERED]), "q", big)
+    assert reference_answer(FakeLLM(references=[covered("x")]), "q", big) == "x"  # found: fine
+    assert reference_answer(FakeLLM(references=[NOT_COVERED]), "q", REPORT) is None  # not clipped
+
+    cases = run_cases(
+        "run-1",
+        big,
+        {"answerable": ["q"]},
+        llm=FakeLLM(references=[NOT_COVERED]),
+        answer_fn=lambda report_id, q, **kw: Answer(question=q, status="answered", text="x"),
+    )
+    assert cases[0].status == "error" and cases[0].error.startswith("ReportTooLongError")
+    assert refusal_scores(cases).answered_unanswerable == []
 
 
 @pytest.mark.parametrize("judgement", [NOT_COVERED, covered("   ")], ids=["not-covered", "blank"])
@@ -349,6 +379,25 @@ def test_missing_ragas_has_a_clear_error(tracking_env, monkeypatch):
         score_with_ragas([case()], llm=None, embeddings=None)
 
 
+def test_nothing_to_score_needs_no_ragas(tracking_env, monkeypatch):
+    monkeypatch.setitem(__import__("sys").modules, "ragas", None)
+    cases = [case("unanswerable", in_report=False, status="not_found")]
+
+    assert score_with_ragas(cases, llm=None, embeddings=None) == cases  # refusal rates still work
+
+
+def test_default_run_config_has_no_ragas_retries(ragas_env):
+    evaluate = FakeEvaluate()
+    seen = []
+    score_with_ragas(
+        [case()],
+        llm=None,
+        embeddings=None,
+        evaluate_fn=lambda *a, run_config, **kw: seen.append(run_config) or evaluate(*a, run_config=run_config, **kw),
+    )
+    assert seen and all(config.max_retries == 0 for config in seen)  # the SDKs retry, not RAGAS
+
+
 def ragas_run_config():
     from ragas.run_config import RunConfig
 
@@ -374,6 +423,33 @@ def test_real_ragas_evaluate_runs_offline(ragas_env, monkeypatch):
     import os
 
     assert os.environ["RAGAS_DO_NOT_TRACK"] == "true"
+
+
+class FakeRagasResult:
+    def __init__(self, scores):
+        self.scores = scores
+
+
+@pytest.mark.parametrize("value, raises", [(0.9, False), (math.nan, True)], ids=["recovered", "lost-a-score"])
+def test_llm_error_is_raised_only_when_it_cost_a_score(ragas_env, monkeypatch, value, raises):
+    """A 429 that a RAGAS retry recovered from leaves every score: the run goes on."""
+    import ragas
+
+    from eval.chatbot_metrics import _ragas_evaluate
+
+    def fake_evaluate(dataset, *, callbacks, **kwargs):
+        callbacks[0].on_llm_error(groq_429())  # one failed attempt
+        return FakeRagasResult([{"faithfulness": value}])
+
+    monkeypatch.setattr(ragas, "evaluate", fake_evaluate)
+    sample = {"user_input": "q", "response": "a", "retrieved_contexts": ["c"]}
+
+    if raises:
+        with pytest.raises(Exception, match="rate limited"):
+            _ragas_evaluate([sample], ["faithfulness"], llm=None, embeddings=None, run_config=None)
+    else:
+        rows = _ragas_evaluate([sample], ["faithfulness"], llm=None, embeddings=None, run_config=None)
+        assert rows == [{"faithfulness": 0.9}]
 
 
 def test_real_ragas_raises_provider_errors_instead_of_nan(ragas_env):

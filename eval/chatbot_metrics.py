@@ -39,11 +39,12 @@ How a run works:
    `RagasScores.failed`.
 
 Errors. A question whose reference or answer comes back malformed (`ChatbotMetricsError`,
-`AnswerError`) is marked `status="error"`, left out of every score and listed in
+`AnswerError`, or a clipped report the judge found no answer in) is marked `status="error"`, left out of every score and listed in
 `ChatbotMetrics.errors`; the other questions still count. Provider errors (rate limit,
 auth, network) propagate, from the chatbot, the judge and RAGAS alike: RAGAS would turn
-them into NaN, so its LLM errors are recorded with a callback and the first one is
-raised once `ragas.evaluate` returns. Scores are never silently based on the survivors.
+them into NaN, so its LLM errors are recorded with a callback and, if any score is
+missing, the first one is raised once `ragas.evaluate` returns. Scores are never silently
+based on the survivors. RAGAS itself doesn't retry (`RAGAS_MAX_RETRIES = 0`): the SDKs do.
 
 Answers are scored without their citation numbers, and contexts without the claims'
 `[S#]` markers. The chatbot and the judge use `core.llm.get_llm(temperature=0)` unless
@@ -52,7 +53,8 @@ are `kb.embeddings.get_embeddings()`; RAGAS gets them through `SymmetricEmbeddin
 because answer relevancy compares the question (`embed_query`) with generated questions
 (`embed_documents`), and bge adds its query instruction to the first only. The reference
 judge gets the report clipped to `MAX_SECTION_CHARS` per section and `MAX_REPORT_CHARS`
-in all, so one call fits free-tier limits. RAGAS's anonymous usage tracking is switched
+in all, so one call fits free-tier limits; a question it finds no answer for in a clipped
+report is an `error` (`ReportTooLongError`), not "not in the report". RAGAS's anonymous usage tracking is switched
 off (`RAGAS_DO_NOT_TRACK=true`). Judging spends LLM quota: one reference call per
 answerable question plus the RAGAS calls (several per sample).
 
@@ -88,10 +90,11 @@ PROMPT_PATH = PROJECT_ROOT / "prompts" / "reference_answer.md"
 # the report reaches the total (about 5k tokens), so one call fits free-tier limits.
 MAX_SECTION_CHARS = 3000
 MAX_REPORT_CHARS = 20000
-# Free-tier friendly defaults for RAGAS's own concurrency and retries.
+# Free-tier friendly defaults for RAGAS's own concurrency. RAGAS doesn't retry: the LLM
+# SDKs already retry 429/5xx (LLM_MAX_RETRIES), and a second layer would multiply attempts.
 RAGAS_MAX_WORKERS = 2
 RAGAS_TIMEOUT_SECONDS = 180
-RAGAS_MAX_RETRIES = 3
+RAGAS_MAX_RETRIES = 0
 _NUMBER_MARKER = re.compile(r"\s*\[(\d+(?:\s*,\s*\d+)*)\]")
 
 CaseKind = Literal["answerable", "unanswerable"]
@@ -99,6 +102,11 @@ CaseKind = Literal["answerable", "unanswerable"]
 
 class ChatbotMetricsError(Exception):
     """The judge LLM did not return a usable reference answer."""
+
+
+class ReportTooLongError(ChatbotMetricsError):
+    """The judge saw only part of a clipped report and found no answer there, so whether
+    the report covers the question is unknown."""
 
 
 class RagasNotInstalledError(ImportError):
@@ -189,40 +197,61 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
-def report_text(report: Report) -> str:
-    """The report as tagged plain text (markers removed, escaped) for the reference judge:
-    each section clipped to MAX_SECTION_CHARS, and no more sections once the text would
-    pass MAX_REPORT_CHARS (logged, as the judge may then miss an answer)."""
-    parts: list[str] = []
-    size = 0
+def _clip_escaped(text: str, limit: int) -> str:
+    """Clip already-escaped text without cutting an entity such as `&lt;` in half."""
+    if len(text) <= limit:
+        return text
+    return re.sub(r"&[a-z]*$", "", text[: limit - 3]).rstrip() + "..."
+
+
+def _report_text(report: Report) -> tuple[str, bool]:
+    """(text, clipped): see `report_text`. `clipped` is True when sections were left out."""
+    topic = f"<topic>{escape_text(one_line(report.topic))}</topic>"
+    parts = [topic]
+    size = len(topic)
     written = [section for section in report.sections if section.claims]
     for n, section in enumerate(written):
         text = "\n".join(one_line(strip_citations(c.text, c.source_ids)) for c in section.claims)
         block = (
             f'<section title="{escape_attr(one_line(section.title))}">\n'
-            f"{escape_text(_clip(text, MAX_SECTION_CHARS))}\n</section>"
+            f"{_clip_escaped(escape_text(text), MAX_SECTION_CHARS)}\n</section>"
         )
-        if parts and size + len(block) > MAX_REPORT_CHARS:
+        if n and size + 1 + len(block) > MAX_REPORT_CHARS:
             logger.warning(
                 "chatbot_metrics.report_clipped sections_left_out=%d max_chars=%d", len(written) - n, MAX_REPORT_CHARS
             )
-            break
+            return "\n".join(parts), True
         parts.append(block)
-        size += len(block)
-    return f"<topic>{escape_text(one_line(report.topic))}</topic>\n" + "\n".join(parts)
+        size += 1 + len(block)
+    return "\n".join(parts), False
+
+
+def report_text(report: Report) -> str:
+    """The report as tagged plain text (markers removed, escaped) for the reference judge:
+    each section's escaped text clipped to MAX_SECTION_CHARS, and no more sections once the
+    whole text (topic line and separators included) would pass MAX_REPORT_CHARS (logged).
+    The first section is always kept."""
+    return _report_text(report)[0]
 
 
 def build_reference_prompt(question: str, report: Report) -> str:
-    return f"<question>{escape_text(one_line(question))}</question>\n\n<report>\n{report_text(report)}\n</report>"
+    return _reference_prompt(question, _report_text(report)[0])
+
+
+def _reference_prompt(question: str, text: str) -> str:
+    return f"<question>{escape_text(one_line(question))}</question>\n\n<report>\n{text}\n</report>"
 
 
 def reference_answer(llm: BaseChatModel, question: str, report: Report) -> str | None:
-    """The answer the whole report supports, or None if the report doesn't cover it.
+    """The answer the report supports, or None if the report doesn't cover it.
 
     Raises:
         ChatbotMetricsError: malformed judge output.
+        ReportTooLongError: the report was clipped and the judge found no answer in the
+            part it saw (later sections might hold it).
     """
-    messages = [SystemMessage(load_system_prompt()), HumanMessage(build_reference_prompt(question, report))]
+    text, clipped = _report_text(report)
+    messages = [SystemMessage(load_system_prompt()), HumanMessage(_reference_prompt(question, text))]
     try:
         result = llm.with_structured_output(ReferenceJudgement).invoke(messages)
         if result is None:
@@ -231,7 +260,11 @@ def reference_answer(llm: BaseChatModel, question: str, report: Report) -> str |
     except (ValidationError, OutputParserException) as exc:
         raise ChatbotMetricsError(f"LLM returned a malformed reference answer: {exc}") from exc
     answer = one_line(judgement.answer)
-    return answer if judgement.covered and answer else None
+    if judgement.covered and answer:
+        return answer
+    if clipped:
+        raise ReportTooLongError("not in the part of the report the judge saw (report clipped)")
+    return None
 
 
 # --- running the chatbot -----------------------------------------------------------------
@@ -404,8 +437,9 @@ class SymmetricEmbeddings(Embeddings):
 def _ragas_evaluate(samples: list[dict[str, Any]], names: Sequence[str], *, llm, embeddings, run_config) -> list[dict]:
     """Run `ragas.evaluate` on `samples` (dicts of SingleTurnSample fields); per-sample scores.
 
-    Raises the first LLM error RAGAS hit (rate limit, auth, network...) instead of
-    returning NaN for it."""
+    If an LLM call failed (rate limit, auth, network...) and a score is missing, the first
+    such error is raised instead of returning NaN for it. An error that a retry recovered
+    from (when `run_config` allows RAGAS retries) costs no score and isn't raised."""
     _require_ragas()
     from ragas import EvaluationDataset, SingleTurnSample, evaluate
 
@@ -421,10 +455,12 @@ def _ragas_evaluate(samples: list[dict[str, Any]], names: Sequence[str], *, llm,
         raise_exceptions=False,  # an unparseable answer is one NaN, not a failed run
         callbacks=[llm_errors],
     )
+    rows = [{name: row.get(_RAGAS_KEYS[name]) for name in names} for row in result.scores]
     if llm_errors.errors:
         logger.warning("chatbot_metrics.ragas_llm_errors count=%d", len(llm_errors.errors))
-        raise llm_errors.errors[0]
-    return [{name: row.get(_RAGAS_KEYS[name]) for name in names} for row in result.scores]
+        if any(_score(value) is None for row in rows for value in row.values()):
+            raise llm_errors.errors[0]
+    return rows
 
 
 def _score(value: Any) -> float | None:
@@ -445,13 +481,19 @@ def score_with_ragas(
 ) -> list[CaseResult]:
     """`cases` with their RAGAS scores filled in (see the module docstring)."""
     embeddings = SymmetricEmbeddings(embeddings) if embeddings is not None else None
-    if run_config is None:
-        _require_ragas()
-        from ragas.run_config import RunConfig
+    config = run_config
 
-        run_config = RunConfig(
-            max_workers=RAGAS_MAX_WORKERS, timeout=RAGAS_TIMEOUT_SECONDS, max_retries=RAGAS_MAX_RETRIES
-        )
+    def evaluate(samples: list[dict[str, Any]], names: Sequence[str]) -> list[dict]:
+        nonlocal config
+        if config is None:  # built only when there is something to score (RAGAS is optional)
+            _require_ragas()
+            from ragas.run_config import RunConfig
+
+            config = RunConfig(
+                max_workers=RAGAS_MAX_WORKERS, timeout=RAGAS_TIMEOUT_SECONDS, max_retries=RAGAS_MAX_RETRIES
+            )
+        return evaluate_fn(samples, names, llm=llm, embeddings=embeddings, run_config=config)
+
     scores: dict[int, dict[str, float | None]] = {i: {} for i in range(len(cases))}
 
     answered = [i for i, c in enumerate(cases) if c.should_answer and not c.refused and c.contexts]
@@ -460,7 +502,7 @@ def score_with_ragas(
             {"user_input": cases[i].question, "response": cases[i].answer, "retrieved_contexts": cases[i].contexts}
             for i in answered
         ]
-        rows = evaluate_fn(samples, ANSWER_METRICS, llm=llm, embeddings=embeddings, run_config=run_config)
+        rows = evaluate(samples, ANSWER_METRICS)
         for i, row in zip(answered, rows, strict=True):
             scores[i].update({name: _score(row.get(name)) for name in ANSWER_METRICS})
 
@@ -478,7 +520,7 @@ def score_with_ragas(
             }
             for i in with_contexts
         ]
-        rows = evaluate_fn(samples, CONTEXT_METRICS, llm=llm, embeddings=embeddings, run_config=run_config)
+        rows = evaluate(samples, CONTEXT_METRICS)
         for i, row in zip(with_contexts, rows, strict=True):
             scores[i].update({name: _score(row.get(name)) for name in CONTEXT_METRICS})
 
@@ -574,6 +616,7 @@ __all__ = [
     "RagasNotInstalledError",
     "RagasScores",
     "RefusalScores",
+    "ReportTooLongError",
     "SymmetricEmbeddings",
     "chatbot_metrics",
     "ragas_scores",
