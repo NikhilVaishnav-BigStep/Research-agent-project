@@ -1,0 +1,250 @@
+"""Version A vs B (T045): the with/without-verify graphs and the comparison report. Offline."""
+
+import re
+
+import pytest
+from langchain_core.runnables import RunnableLambda
+from langgraph.types import Overwrite
+
+from agents.research import stubs
+from agents.research.compile import compile_report
+from agents.research.state import Outline, OutlineSection, SectionSources, new_research_state
+from agents.research.verify import ClaimVerdict, SourceVerdict, VerifyJudgement, make_verify_node
+from core.models import Claim, Section, SectionStatus, Source
+from eval import compare as cmp
+from eval.citation_metrics import CitationMetrics, CitationValidityScore, GroundednessScore
+from eval.report_metrics import CoverageScore, DiversityScore, ReportMetrics, StructureScore
+from eval.system_metrics import RunMetrics
+from eval.versions import WITH_VERIFY, WITHOUT_VERIFY, research_graph, research_nodes, skip_verify
+
+TOPIC = "EVs in India"
+BAD = "WRONG"
+
+
+# ------------------------------------------------------------------ the two versions
+
+
+def planner(state):
+    outline = Outline(topic=state["topic"], sections=[OutlineSection(title="Market"), OutlineSection(title="Policy")])
+    return {"outline": outline, "sections": Overwrite(outline.to_sections())}
+
+
+def search(state):
+    sources = {f"S{i}": Source(id=f"S{i}", url=f"https://news.test/{i}", title=f"S{i}", content="Text.") for i in (1, 2)}
+    entries = {"market": SectionSources(source_ids=["S1"]), "policy": SectionSources(source_ids=["S2"])}
+    return {"sources": sources, "section_sources": entries}
+
+
+def writer(state):
+    """One supported and one unsupported (BAD) claim per planned section."""
+    drafted = {}
+    for sid, section in state["sections"].items():
+        if section.status != SectionStatus.PLANNED:
+            continue
+        src = state["section_sources"][sid].source_ids[0]
+        claims = [Claim(text=f"{section.title} fact [{src}].", source_ids=[src]),
+                  Claim(text=f"{section.title} {BAD} figure [{src}].", source_ids=[src])]
+        drafted[sid] = section.model_copy(update={"claims": claims, "status": SectionStatus.DRAFTED})
+    return {"sections": drafted, "version": 1} if drafted else {}
+
+
+class VerifyLLM:
+    def __init__(self):
+        self.calls = 0
+
+    def with_structured_output(self, schema):
+        def run(messages):
+            self.calls += 1
+            claims = re.findall(r'<claim number="(\d+)" cites="([^"]*)">(.*)</claim>', messages[1].content)
+            return VerifyJudgement(claims=[
+                ClaimVerdict(
+                    claim_number=int(n),
+                    sources=[SourceVerdict(source_id=c, supported=BAD not in t, reason="r")],
+                    fully_supported=BAD not in t,
+                    reason="r",
+                )
+                for n, c, t in claims
+            ])
+
+        return RunnableLambda(run)
+
+
+def offline_nodes(verifier):
+    return {
+        "planner": planner,
+        "search": search,
+        "reader": stubs.reader,
+        "writer": writer,
+        "verify": make_verify_node(verifier),
+    }
+
+
+def report_texts(state):
+    return [c.text for s in compile_report(state).sections for c in s.claims]
+
+
+def test_with_verify_drops_unsupported_claims_and_without_verify_keeps_them():
+    verifier = VerifyLLM()
+    a = research_graph(WITH_VERIFY, offline_nodes(verifier)).invoke(new_research_state(TOPIC))
+    assert verifier.calls == 2
+    assert not any(BAD in t for t in report_texts(a))
+    assert set(a["verification"]) == {"market", "policy"}
+
+    verifier = VerifyLLM()
+    b = research_graph(WITHOUT_VERIFY, offline_nodes(verifier)).invoke(new_research_state(TOPIC))
+    assert verifier.calls == 0  # version B never calls verify
+    assert sum(BAD in t for t in report_texts(b)) == 2  # unchecked claims reach the report
+    assert b["verification"] == {} and b["rewrites"] == {}
+    assert all(s.status == SectionStatus.VERIFIED for s in b["sections"].values())
+
+
+def test_skip_verify_is_status_only():
+    state = new_research_state(TOPIC)
+    claims = [Claim(text="x [S1].", source_ids=["S1"])]
+    state["sections"] = {
+        "a": Section(title="A", claims=claims, status=SectionStatus.DRAFTED),
+        "b": Section(title="B"),
+    }
+    update = skip_verify(state)
+    assert set(update) == {"sections"}  # no version bump, no verdicts
+    assert update["sections"]["a"].status == SectionStatus.VERIFIED and update["sections"]["a"].claims == claims
+    assert skip_verify(new_research_state(TOPIC)) == {}
+
+
+def test_version_nodes_win_over_overrides_and_unknown_versions_fail():
+    overrides = {"verify": "mine", "planner": "p"}
+    assert research_nodes(WITH_VERIFY, overrides) == overrides
+    assert research_nodes(WITHOUT_VERIFY, overrides) == {"verify": skip_verify, "planner": "p"}
+    with pytest.raises(ValueError, match="unknown version"):
+        research_nodes("with-magic")
+
+
+# ------------------------------------------------------------------ results rows
+
+
+def test_metric_row_flattens_the_metric_objects():
+    citation = CitationMetrics(
+        topic=TOPIC,
+        citation_validity=CitationValidityScore(score=0.8, valid=4, total=5, failing=[]),
+        groundedness=GroundednessScore(score=0.75, hallucination_rate=0.25, grounded=3, total=4, failing=[]),
+    )
+    report = ReportMetrics(
+        topic=TOPIC,
+        coverage=CoverageScore(score=0.6, covered=3, total=5, aspects=[]),
+        diversity=DiversityScore(score=0.9, cited_sources=5, unique_domains=4),
+        structure=StructureScore(clarity=4, organization=4, flow=3, overall=3.67),
+    )
+    system = RunMetrics(run_id="r", latency_s=42.0, total_tokens=9000, cost_usd=None, llm_calls=7)
+    row = cmp.metric_row(citation=citation, report=report, system=system)
+    assert row["citation_validity"] == 0.8 and row["groundedness"] == 0.75 and row["hallucination_rate"] == 0.25
+    assert (row["coverage"], row["source_diversity"], row["structure"]) == (0.6, 0.9, 3.67)
+    assert (row["latency_s"], row["total_tokens"], row["cost_usd"], row["llm_calls"]) == (42.0, 9000.0, None, 7.0)
+    assert set(row) <= set(cmp.METRICS)
+    assert cmp.metric_row() == {}
+
+
+# ------------------------------------------------------------------ comparing
+
+
+def write_csv(path, rows, id_column="topic_id"):
+    columns = [id_column] + sorted({k for r in rows for k in r if k != "id"})
+    lines = [",".join(columns)]
+    for r in rows:
+        lines.append(",".join([r["id"]] + [str(r.get(c, "")) for c in columns[1:]]))
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+A_ROWS = [
+    {"id": "ev-india", "groundedness": 0.9, "citation_validity": 0.85, "coverage": 0.8, "hallucination_rate": 0.1,
+     "total_tokens": 12000, "latency_s": 60, "llm_calls": 9, "custom_score": 3},
+    {"id": "solar-kenya", "groundedness": 0.95, "citation_validity": 0.9, "coverage": 0.6, "hallucination_rate": 0.05,
+     "total_tokens": 10000, "latency_s": 50, "llm_calls": 8, "custom_score": 5},
+    {"id": "only-in-a", "groundedness": 0.1},
+]
+B_ROWS = [
+    {"id": "ev-india", "groundedness": 0.6, "citation_validity": 0.7, "coverage": 0.8, "hallucination_rate": 0.4,
+     "total_tokens": 8000, "latency_s": 40, "llm_calls": 5, "custom_score": 4},
+    {"id": "solar-kenya", "groundedness": 0.7, "citation_validity": "", "coverage": 0.7, "hallucination_rate": 0.3,
+     "total_tokens": 7000, "latency_s": 35, "llm_calls": 4, "custom_score": 4},
+]
+
+
+@pytest.fixture
+def comparison(tmp_path):
+    a = write_csv(tmp_path / "with-verify.csv", A_ROWS)
+    b = write_csv(tmp_path / "without-verify.csv", B_ROWS, id_column="id")
+    return cmp.compare_files(a, b, label_a="with verify", label_b="without verify")
+
+
+def test_compare_covers_every_metric_over_shared_topics(comparison):
+    assert comparison.topics == ["ev-india", "solar-kenya"] and comparison.only_a == ["only-in-a"]
+    names = [m.name for m in comparison.metrics]
+    assert names == ["citation_validity", "groundedness", "hallucination_rate", "coverage",
+                     "latency_s", "total_tokens", "llm_calls", "custom_score"]  # known order, then the rest
+    g = comparison.metric("groundedness")
+    assert (round(g.mean_a, 3), round(g.mean_b, 3), g.topics, g.winner) == (0.925, 0.65, 2, "a")
+    assert comparison.metric("hallucination_rate").winner == "a"  # lower is better
+    assert comparison.metric("total_tokens").winner == "b"
+    assert comparison.metric("coverage").winner == "b"  # 0.7 vs 0.75 mean
+    cv = comparison.metric("citation_validity")  # B is missing it for one topic
+    assert (cv.topics, cv.mean_a, cv.mean_b) == (1, 0.85, 0.7)
+    custom = comparison.metric("custom_score")
+    assert custom.better is None and custom.winner is None and custom.delta == 0
+
+
+def test_findings_summarize_quality_and_cost(comparison):
+    lines = cmp.findings(comparison)
+    assert lines[0].startswith("Report quality: with verify is better on 3 of 4 metrics")
+    assert "without verify on 1 (Coverage)" in lines[0]
+    assert lines[1].startswith("Cost of with verify compared with without verify, per topic: latency per run +17.5 s")
+    assert "total tokens +3,500 (+47%)" in lines[1]
+    assert "Groundedness: with verify 0.93 vs without verify 0.65 (+0.28, higher is better): with verify is better." in lines
+    assert lines[-1].startswith("Not compared (results for one version only): with verify: only-in-a")
+
+
+def test_report_has_a_row_for_every_metric_charts_and_findings(comparison):
+    """Done when: comparison table for every metric; findings summarized."""
+    md = cmp.render_markdown(comparison, title="Verify comparison")
+    table = md.split("## Metrics")[1].split("##")[0]
+    for m in comparison.metrics:
+        assert f"| {m.label} |" in table
+    assert md.count("```mermaid") == 2 and "xychart-beta" in md
+    assert 'x-axis ["Citation validity", "Groundedness", "Coverage"]' in md
+    assert "bar [0.850, 0.925, 0.700]" in md
+    assert "| ev-india | 0.85 / 0.70 | 0.90 / 0.60 |" in md
+    assert "## Findings" in md and "- Report quality: with verify is better" in md
+
+
+def test_labels_are_escaped_in_tables_and_charts(tmp_path):
+    a = write_csv(tmp_path / "a.csv", [{"id": 'x"|[y]', "groundedness": 0.5}])
+    b = write_csv(tmp_path / "b.csv", [{"id": 'x"|[y]', "groundedness": 0.4}])
+    md = cmp.render_markdown(cmp.compare_files(a, b, label_a="A|1", label_b="B"))
+    assert "A: A\\|1" in md and "| x\"\\|[y] |" in md
+    assert 'x-axis ["x | y"]' in md  # quotes and brackets can't break the chart
+
+
+def test_bad_inputs_are_clear_errors(tmp_path):
+    (tmp_path / "no-id.csv").write_text("score\n1\n")
+    with pytest.raises(ValueError, match="no topic id column"):
+        cmp.load_results(tmp_path / "no-id.csv")
+    (tmp_path / "empty.csv").write_text("topic_id,score\n")
+    with pytest.raises(ValueError, match="no result rows"):
+        cmp.load_results(tmp_path / "empty.csv")
+    with pytest.raises(ValueError, match="no topic in common"):
+        cmp.compare({"a": {"x": 1.0}}, {"b": {"x": 1.0}})
+
+
+def test_duplicate_rows_for_a_topic_are_averaged(tmp_path):
+    path = write_csv(tmp_path / "r.csv", [{"id": "t", "groundedness": 0.4}, {"id": "t", "groundedness": 0.8}])
+    assert cmp.load_results(path) == {"t": {"groundedness": pytest.approx(0.6)}}
+
+
+def test_command_line_writes_the_report(tmp_path, capsys):
+    a = write_csv(tmp_path / "with-verify.csv", A_ROWS)
+    b = write_csv(tmp_path / "without-verify.csv", B_ROWS)
+    out = tmp_path / "out" / "cmp.md"
+    assert cmp.main([str(a), str(b), "--out", str(out)]) == 0
+    assert out.read_text().startswith("# with-verify vs without-verify")
+    assert "report:" in capsys.readouterr().out
+    assert cmp.main([str(a), str(tmp_path / "missing.csv"), "--out", str(out)]) == 1

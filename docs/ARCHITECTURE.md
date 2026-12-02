@@ -238,8 +238,8 @@ safe:
 
 * **Citation structure, then citation support.** The writer guarantees structure (every
   kept paragraph cites a source it was given, with no URL); verify checks that the
-  source actually supports the text. Keeping the two apart will let the version
-  comparison (T045) measure what verify adds. *Trade-off:* one more LLM call per section.
+  source actually supports the text. Keeping the two apart lets the version
+  comparison (T045, `eval/versions.py`) measure what verify adds. *Trade-off:* one more LLM call per section.
 * **One rewrite, then drop.** A rejected claim gets one chance to come back supported;
   after that it is dropped and logged. Verify judges only corrected claims, so a claim
   it already accepted can't be lost to a different verdict on a second look. *Trade-off:*
@@ -490,8 +490,17 @@ applies them to every topic in one command is T044.
   prompt, so it can grade a report produced without verify, and a report isn't graded
   by the prompt that filtered it. This is what makes the with/without-verify version
   comparison (T045) meaningful.
-* **Still to come:** chatbot quality metrics (T042), the eval runner that runs every
-  topic and metric in one command (T044), and the version comparison (T045).
+* **Version comparison (T045):** `eval/versions.py` defines the two versions the brief
+  suggests, `with-verify` (the system as it ships) and `without-verify` (the verify node
+  replaced by `skip_verify`, which passes drafted sections through unchecked), as node
+  overrides on the same research graph. `eval/compare.py` compares two results files:
+  a table with every metric (means over the topics both versions ran, the difference,
+  and which version is better), Mermaid charts, a per-topic table and a findings
+  summary (`uv run python -m eval.compare A.csv B.csv`). `metric_row` fixes the
+  results columns, so the runner and the comparison agree on names.
+* **Still to come:** chatbot quality metrics (T042), and the eval runner that runs every
+  topic and metric of a version in one command (T044), which produces the two results
+  files.
 
 *Trade-off:* LLM-as-judge metrics cost calls and vary a little between runs; the judges
 run at temperature 0 and use fixed rubrics to keep that small.
