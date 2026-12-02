@@ -27,11 +27,16 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-playwright>=0.10.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Browser end-to-end tests (tests/e2e/) start real servers and need Chromium
+# (`uv run playwright install chromium`): run them with `uv run pytest -m e2e`.
+addopts = ["-m", "not e2e"]
+markers = ["e2e: end-to-end browser tests against the running API and UI (opt-in)"]
 
 [tool.uv]
 # chromadb requires onnxruntime only for its built-in default embedding function, which

@@ -302,6 +302,24 @@ The UI finds the API through `API_URL` and needs no LLM or search keys itself. R
 | Chat       | Placeholder until T037                                                       |
 | Evaluation | Placeholder until T044-T046                                                  |
 
+## End-to-end tests
+
+`tests/e2e/` drives the real Streamlit UI in Chromium (Playwright) against the real API
+server. Only the research agent's nodes are stubs (`tests/e2e/stub_app.py`), so the
+tests are deterministic, need no keys and make no LLM, search or tracing calls. They
+cover the outline review and approval flow, progress, the report with linked citations,
+the Markdown download, opening a run by ID, escaping of user/model text, and every
+error state (provider error while planning, failed run, run with no verified section,
+unknown run ID, unreachable API).
+
+```bash
+uv run playwright install chromium    # once
+uv run pytest -m e2e                  # starts the API and UI on free ports, ~20 s
+uv run pytest -m e2e --headed         # watch the browser
+```
+
+Plain `uv run pytest` skips them (`-m "not e2e"` in `pyproject.toml`).
+
 ## Contributing
 
 - `main` is protected: work on a branch and open a pull request.
