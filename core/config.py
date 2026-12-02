@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     # A local Hugging Face text-classification model (no key, downloaded once on first use)
     # with negative/neutral/positive labels.
     hf_sentiment_model: str = Field(default="cardiffnlp/twitter-roberta-base-sentiment-latest", min_length=1)
+    # false skips the node in the analysis graph (no ~500 MB download, no CPU time, no results).
+    source_sentiment_enabled: bool = True
 
     # --- Vector store and retriever for the knowledge base (T033) ---
     # One Chroma collection per report, persisted in this directory (relative paths are

@@ -23,8 +23,9 @@ Fields:
 * `overall_sentiment`: the overall label and justification (T027), or None.
 * `source_sentiments`: per-source sentiment (T028), keyed by `Source.id` for the
   sources the report cites, merged by ID like `section_sentiments`. Each entry keeps
-  `text_hash` (`source_hash()` of the page text it was computed from), so a re-run
-  redoes only new or changed sources and drops sources the report no longer cites.
+  `text_hash` (`source_hash()` of the page text plus the model name and passage cap it
+  was computed with), so a re-run redoes only new or changed sources (or all of them
+  after a model switch) and drops sources the report no longer cites.
 * `recommendations`: takeaways, opportunities, risks and next steps (T029), or None.
   Every item names the report sections it rests on; `Recommendations.check_sections`
   rejects IDs that are not written sections of the report, and the graph runs it on
@@ -115,15 +116,18 @@ class SourceSentiment(_Model):
     passage_labels: dict[SentimentLabel, int] = Field(
         default_factory=dict, description="How many passages got each label."
     )
+    model: str = Field(default="", description="The classifier model that produced this result.")
     text_hash: str = Field(
         default="",
-        description="source_hash() of the classified text; empty = unknown, so it is re-analysed.",
+        description="source_hash() of the classified text and settings; empty = unknown, so it is re-analysed.",
     )
 
 
-def source_hash(source: Source) -> str:
-    """sha256 hex of the source text the classifier reads; differs when the page text changed."""
-    return hashlib.sha256(source.content.encode()).hexdigest()
+def source_hash(source: Source, settings_key: str = "") -> str:
+    """sha256 hex of what decides a source's result: its page text plus `settings_key`
+    (the model name and passage cap). It differs when the page text changed or the
+    source would be classified differently, e.g. after switching `HF_SENTIMENT_MODEL`."""
+    return hashlib.sha256(f"{settings_key}\n{source.content}".encode()).hexdigest()
 
 
 class RecommendationItem(_Model):

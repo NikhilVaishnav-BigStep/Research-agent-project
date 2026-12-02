@@ -20,7 +20,9 @@ dependencies = [
     "sentence-transformers>=6.3.0",
     "streamlit>=1.67.0",
     "tavily-python>=0.8.5",
+    "torch>=2.15.0",
     "trafilatura>=2.4.0",
+    "transformers>=5.24.1",
     "uvicorn>=0.55.0",
 ]
 

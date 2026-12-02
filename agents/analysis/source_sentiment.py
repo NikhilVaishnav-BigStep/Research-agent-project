@@ -9,24 +9,32 @@ negative / neutral / positive), and aggregates per source: `scores` = mean of th
 passage probabilities, `label` = the most likely label of that mean, `passage_labels`
 = how many passages got each label. Results go to `source_sentiments[source_id]`.
 
-The model runs locally (no key, no quota). It is downloaded from the Hugging Face Hub
-on first use (~500 MB), loaded once per process, and only when there is something to
-classify. Inputs longer than the model's 512 tokens are truncated by the pipeline,
-but passages are kept well below that.
+The model runs locally on the CPU (no key, no quota). It is downloaded from the
+Hugging Face Hub on first use (~500 MB), loaded once per process, and only when there
+is something to classify. Inputs longer than the model's 512 tokens are truncated by
+the pipeline, but passages are kept well below that. Set `SOURCE_SENTIMENT_ENABLED=false`
+to skip the node entirely (no download, no results).
 
-Re-runs (same pattern as T027's sentiment node): a source whose text is unchanged
-since it was classified (`SourceSentiment.text_hash` == `source_hash(source)`) is not
-classified again; results for sources the report no longer cites, or whose text
-changed, are deleted (`None` through `merge_by_id`) or replaced.
+Limitation: the default model was trained on tweets. On factual article text it
+leans towards `neutral`, so a source labelled neutral often means "factual", not
+"balanced"; the mean `scores` show how close the other labels came.
+
+Re-runs (same pattern as T027's sentiment node): a source whose result is still valid
+(`SourceSentiment.text_hash` == `source_hash(source, settings_key(model, max_passages))`,
+i.e. same page text, same model, same passage cap) is not classified again; results
+for sources the report no longer cites, or whose text or model changed, are deleted
+(`None` through `merge_by_id`) or replaced.
 
 Failures:
 
 * A cited source without page text (the reader could not read it) is logged to
   `errors` as `[<source id>] ...` and skipped.
-* A classifier failure for one source is logged and that source is skipped; if it
-  fails for every source it should classify, the first error is raised.
+* A classifier failure for one source (including a `KeyError`/`IndexError` from the
+  model library) is logged and that source is skipped; if it fails for every source
+  it should classify, the first error is raised.
 * The model failing to load (e.g. no network for the first download) is raised.
-* Programming errors always propagate.
+* Programming errors (`AttributeError`, `TypeError`, `NameError`, `AssertionError`,
+  `ImportError`) always propagate.
 """
 
 import logging
@@ -44,6 +52,7 @@ from agents.analysis.state import (
     source_hash,
 )
 from agents.research.state import ErrorRecord
+from core.config import get_settings
 from core.models import Source
 
 logger = logging.getLogger(__name__)
@@ -60,8 +69,10 @@ _LABEL_ALIASES: dict[str, SentimentLabel] = {
     "neutral": "neutral", "neu": "neutral", "label_1": "neutral",
     "positive": "positive", "pos": "positive", "label_2": "positive",
 }
-# Same as the other nodes: exceptions that mean a bug in our code, never a failed model call.
-_BUG_TYPES = (AttributeError, TypeError, NameError, LookupError, AssertionError, ImportError)
+# Exceptions that mean a bug in our code, never a failed model call. Unlike the LLM
+# nodes, LookupError is not here: KeyError/IndexError raised inside the model library
+# are a failed classification of that source, logged and skipped (review on PR #33).
+_BUG_TYPES = (AttributeError, TypeError, NameError, AssertionError, ImportError)
 
 # A classifier takes passages and returns, per passage, the probability of each label.
 Classifier = Callable[[list[str]], list[SentimentScores]]
@@ -166,7 +177,14 @@ def _load_classifier(model_name: str) -> Classifier:
 # ------------------------------------------------------------------------------ aggregate
 
 
-def aggregate(source_id: str, passage_scores: Sequence[SentimentScores], text_hash: str = "") -> SourceSentiment:
+def settings_key(model_name: str, max_passages: int) -> str:
+    """What besides the page text decides a source's result; part of its `text_hash`."""
+    return f"model={model_name}|max_passages={max_passages}"
+
+
+def aggregate(
+    source_id: str, passage_scores: Sequence[SentimentScores], text_hash: str = "", model: str = ""
+) -> SourceSentiment:
     """Per-source result: mean probabilities, their most likely label, and per-passage label counts."""
     if not passage_scores:
         raise SourceSentimentError("no passage scores to aggregate")
@@ -183,19 +201,23 @@ def aggregate(source_id: str, passage_scores: Sequence[SentimentScores], text_ha
         scores=mean,
         passages=n,
         passage_labels=counts,
+        model=model,
         text_hash=text_hash,
     )
 
 
-def analyse_source(classifier: Classifier, source: Source, *, max_passages: int = MAX_PASSAGES) -> SourceSentiment:
-    """Sentiment of one source's page text. Raises SourceSentimentError or the classifier's errors."""
+def analyse_source(
+    classifier: Classifier, source: Source, *, model: str = "", max_passages: int = MAX_PASSAGES
+) -> SourceSentiment:
+    """Sentiment of one source's page text with `model` (recorded on the result and in its
+    hash). Raises SourceSentimentError or the classifier's errors."""
     passages = split_passages(source.content, max_passages=max_passages)
     if not passages:
         raise SourceSentimentError("no page text to analyse")
     scores = classifier(passages)
     if len(scores) != len(passages):
         raise SourceSentimentError(f"classifier returned {len(scores)} results for {len(passages)} passages")
-    return aggregate(source.id, scores, source_hash(source))
+    return aggregate(source.id, scores, source_hash(source, settings_key(model, max_passages)), model)
 
 
 # ------------------------------------------------------------------------------ node
@@ -207,18 +229,26 @@ def make_source_sentiment_node(
     model: str | None = None,
     max_passages: int = MAX_PASSAGES,
 ):
-    """Source-sentiment node using `classifier` (default: the `HF_SENTIMENT_MODEL` pipeline,
-    or `model` if given, loaded only when a source needs classifying)."""
+    """Source-sentiment node using `classifier` (default: the pipeline for `model`, or
+    `HF_SENTIMENT_MODEL`, loaded only when a source needs classifying). `model` also names
+    the results (and their hash) when a custom `classifier` is given.
+
+    With `SOURCE_SENTIMENT_ENABLED=false` the node does nothing (no model load)."""
     if max_passages < 1:
         raise ValueError("max_passages must be at least 1")
 
     def source_sentiment(state: AnalysisState) -> dict[str, Any]:
+        settings = get_settings()
+        if not settings.source_sentiment_enabled:
+            return {}
+        model_name = model or settings.hf_sentiment_model
+        key = settings_key(model_name, max_passages)
         report = state["report"]
         known = dict(state.get("source_sentiments") or {})
         cited = report.references()
-        # Still valid: cited sources whose text is unchanged since they were classified.
+        # Still valid: same page text, model and passage cap as when they were classified.
         current = {
-            s.id: known[s.id] for s in cited if s.id in known and known[s.id].text_hash == source_hash(s)
+            s.id: known[s.id] for s in cited if s.id in known and known[s.id].text_hash == source_hash(s, key)
         }
         todo = [s for s in cited if s.id not in current]
         stale = [sid for sid in known if sid not in current]  # changed or no longer cited
@@ -237,15 +267,11 @@ def make_source_sentiment_node(
 
         new: dict[str, SourceSentiment] = {}
         if readable:
-            run = classifier
-            if run is None:
-                from core.config import get_settings
-
-                run = _load_classifier(model or get_settings().hf_sentiment_model)
+            run = classifier or _load_classifier(model_name)
             failures: list[tuple[Source, Exception]] = []
             for source in readable:
                 try:
-                    new[source.id] = analyse_source(run, source, max_passages=max_passages)
+                    new[source.id] = analyse_source(run, source, model=model_name, max_passages=max_passages)
                 except _BUG_TYPES:
                     raise  # a bug in our code, not a failed classification
                 except Exception as exc:

@@ -10,7 +10,9 @@ from agents.analysis.source_sentiment import (
     MAX_PASSAGE_CHARS,
     SourceSentimentError,
     aggregate,
+    MAX_PASSAGES,
     make_source_sentiment_node,
+    settings_key,
     split_passages,
     to_scores,
 )
@@ -21,11 +23,14 @@ from agents.analysis.state import (
     new_analysis_state,
     source_hash,
 )
+from core.config import get_settings
 from core.models import Claim, Report, Section, SectionStatus, Source
 
 # The LLM-backed analysis nodes (T027 sentiment, T029 recommendations) run as stubs here;
 # source sentiment uses the real node (with conftest's offline model, or a FakeClassifier).
 NO_LLM = {"sentiment": stubs.sentiment, "recommendations": stubs.recommendations}
+
+DEFAULT_MODEL = "cardiffnlp/twitter-roberta-base-sentiment-latest"
 
 # Captured at import, before conftest replaces it with an offline fake.
 REAL_LOAD_CLASSIFIER = node_module._load_classifier
@@ -154,7 +159,8 @@ def test_node_classifies_each_cited_source():
     update = make_source_sentiment_node(classifier)(state_for(report))
     results = update["source_sentiments"]
     assert {sid: r.label for sid, r in results.items()} == {"S1": "positive", "S2": "negative"}
-    assert results["S1"].text_hash == source_hash(report.sources["S1"])
+    assert results["S1"].model == DEFAULT_MODEL
+    assert results["S1"].text_hash == source_hash(report.sources["S1"], settings_key(DEFAULT_MODEL, MAX_PASSAGES))
     assert "errors" not in update
 
 
@@ -212,6 +218,65 @@ def test_bugs_propagate():
 
     with pytest.raises(TypeError):
         make_source_sentiment_node(broken)(state_for(make_report(src("S1"))))
+
+
+@pytest.mark.parametrize("error", [KeyError("logits"), IndexError("list index out of range")])
+def test_lookup_errors_from_the_model_library_are_logged_per_source(error):
+    """Review on PR #33: KeyError/IndexError raised by the model library are a failed
+    classification of that source, not a bug that fails the whole run."""
+
+    def flaky(passages):
+        if passages == ["breaks"]:
+            raise error
+        return [POS for _ in passages]
+
+    update = make_source_sentiment_node(flaky)(state_for(make_report(src("S1", "good"), src("S2", "breaks"))))
+    assert set(update["source_sentiments"]) == {"S1"}
+    assert f"[S2] classification failed ({type(error).__name__}" in update["errors"][0].message
+
+
+def test_switching_the_model_reclassifies_every_source():
+    """Review on PR #33: results from another model are not reused."""
+    s1, s2 = src("S1", "good"), src("S2", "bad")
+    first = make_source_sentiment_node(FakeClassifier(), model="old/model")(state_for(make_report(s1, s2)))
+    assert {r.model for r in first["source_sentiments"].values()} == {"old/model"}
+
+    classifier = FakeClassifier()
+    state = {**state_for(make_report(s1, s2)), "source_sentiments": first["source_sentiments"]}
+    update = make_source_sentiment_node(classifier, model="new/model")(state)
+    assert classifier.calls == [["good"], ["bad"]]  # both classified again
+    assert {r.model for r in update["source_sentiments"].values()} == {"new/model"}
+
+    # Same model again: nothing to do.
+    state = {**state, "source_sentiments": update["source_sentiments"]}
+    assert make_source_sentiment_node(FakeClassifier(), model="new/model")(state) == {}
+
+
+def test_hf_sentiment_model_setting_change_reclassifies(monkeypatch):
+    s1 = src("S1", "good")
+    node = make_source_sentiment_node(FakeClassifier())
+    first = node(state_for(make_report(s1)))["source_sentiments"]
+    monkeypatch.setenv("HF_SENTIMENT_MODEL", "other/sentiment-model")
+    get_settings.cache_clear()
+    update = node({**state_for(make_report(s1)), "source_sentiments": first})
+    assert update["source_sentiments"]["S1"].model == "other/sentiment-model"
+
+
+def test_changing_the_passage_cap_reclassifies():
+    s1 = src("S1", "good")
+    first = make_source_sentiment_node(FakeClassifier(), max_passages=20)(state_for(make_report(s1)))
+    state = {**state_for(make_report(s1)), "source_sentiments": first["source_sentiments"]}
+    assert "S1" in make_source_sentiment_node(FakeClassifier(), max_passages=5)(state)["source_sentiments"]
+
+
+def test_disabled_node_does_nothing(monkeypatch):
+    def must_not_load(model_name):
+        raise AssertionError("model loaded although the node is disabled")
+
+    monkeypatch.setattr(node_module, "_load_classifier", must_not_load)
+    monkeypatch.setenv("SOURCE_SENTIMENT_ENABLED", "false")
+    get_settings.cache_clear()
+    assert node_module.source_sentiment(state_for(make_report(src("S1", "good")))) == {}
 
 
 def test_rerun_skips_unchanged_reclassifies_changed_and_drops_uncited():

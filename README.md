@@ -44,6 +44,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `HF_EMBEDDINGS_MODEL` | `BAAI/bge-small-en-v1.5` | Local embeddings model (downloaded on first use) |
 | `GEMINI_EMBEDDINGS_MODEL` | `gemini-embedding-001` | Gemini embeddings model (needs `GOOGLE_API_KEY`) |
 | `HF_SENTIMENT_MODEL` | `cardiffnlp/twitter-roberta-base-sentiment-latest` | Local per-source sentiment model (downloaded on first use; negative/neutral/positive labels) |
+| `SOURCE_SENTIMENT_ENABLED` | `true`              | `false` skips per-source sentiment in the analysis graph (no model download) |
 | `CHROMA_DIR`        | `data/chroma`             | Chroma directory for the knowledge base, one collection per report (relative to project root) |
 | `RETRIEVER_K`       | `4`                       | Most chunks the retriever returns per question (1–50) |
 | `RETRIEVER_MIN_SCORE` | `0.5`                   | Lowest relevance score returned (cosine similarity, 0–1); tuned for bge-small |
@@ -185,6 +186,13 @@ reply.answer                # grounded answer with citations, or "I don't know"
 
 - A follow-up is rewritten into a standalone question from the last `CHAT_HISTORY_TURNS` turns before it is searched and answered; the first question of a session is used as is. If the rewrite fails, the original question is used.
 - A session is bound to the report of its first turn; using it with another report raises `SessionConflictError`. A turn is stored only after an answer was produced.
+
+## Analysis: per-source sentiment
+
+`run_analysis(report)` (`agents/analysis/graph.py`) also classifies the text of every cited source with a local Hugging Face model (`HF_SENTIMENT_MODEL`, default `cardiffnlp/twitter-roberta-base-sentiment-latest`) and aggregates the passages per source into `result["source_sentiments"][source_id]` (label, mean negative/neutral/positive scores, passage counts).
+
+- **First run downloads the model** (about 500 MB, cached by Hugging Face afterwards), and it runs on the CPU inside the analysis run. Set `SOURCE_SENTIMENT_ENABLED=false` to skip it.
+- **Limitation:** the default model was trained on tweets; on factual article text it leans towards `neutral`, so "neutral" often means "factual". Look at the mean `scores` for how close the other labels came.
 
 ## Run the API
 
