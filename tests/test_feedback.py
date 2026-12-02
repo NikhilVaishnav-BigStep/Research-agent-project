@@ -50,7 +50,17 @@ def planner(state):
             OutlineSection(title="Policy", subtopics=["subsidies"]),
         ],
     )
-    return {"outline": outline, "sections": Overwrite(outline.to_sections())}
+    # The planner contract (state.py, "Planning replaces"): a new plan starts a new report.
+    return {
+        "outline": outline,
+        "sections": Overwrite(outline.to_sections()),
+        "section_sources": Overwrite({}),
+        "verification": Overwrite({}),
+        "rewrites": Overwrite({}),
+        "feedback": Overwrite([]),
+        "changes": Overwrite([]),
+        "pending_change": None,
+    }
 
 
 class FakeWeb:
@@ -327,6 +337,25 @@ def test_update_failing_midway_resumes_from_the_pending_change():
     assert latest_change(after).status == "applied" and after["pending_change"] is None
     assert claims(after, "market")[0].startswith("Market draft 2")
     assert len(after["changes"]) == 1
+
+
+def test_new_run_on_a_thread_with_unhandled_feedback_plans_afresh():
+    """Review: a new research run must plan, not handle the old report's feedback."""
+    llm = RouterLLM(ConnectionError("provider down"), classified("expand_section", 1))
+    graph, _ = finished_run(llm)
+    with pytest.raises(ConnectionError):
+        submit_feedback(graph, "t1", "Make section 2 more detailed")
+    assert pending_feedback(graph.get_state(thread_config("t1")).values) is not None
+
+    fresh = graph.invoke(new_research_state("Solar in Kenya"), thread_config("t1"))
+    assert fresh["outline"].topic == "Solar in Kenya"
+    assert list(fresh["sections"]) == ["background", "market", "policy"]
+    assert all(s.status == SectionStatus.VERIFIED for s in fresh["sections"].values())
+    assert (fresh["feedback"], fresh["changes"], fresh["pending_change"]) == ([], [], None)
+    assert len(llm.prompts) == 1  # the old request was not classified again
+
+    after = submit_feedback(graph, "t1", "Expand section 1")  # feedback on the new report works
+    assert (latest_change(after).status, after["changes"][0].instruction) == ("applied", "Expand section 1")
 
 
 def test_works_without_a_checkpointer():

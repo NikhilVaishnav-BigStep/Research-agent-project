@@ -166,6 +166,9 @@ def make_planner_node(llm: BaseChatModel | None = None):
             "section_sources": Overwrite({}),
             "verification": Overwrite({}),
             "rewrites": Overwrite({}),
+            "feedback": Overwrite([]),
+            "changes": Overwrite([]),
+            "pending_change": None,
         }
 
     return planner
