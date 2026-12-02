@@ -19,6 +19,7 @@ uv run pytest                                  # all tests (no API keys or netwo
 uv run pytest tests/test_search.py             # one file
 uv run pytest tests/test_search.py::test_falls_back_on_empty_results   # one test
 uv run pytest -k tavily                        # by keyword
+uv run pytest -m e2e                           # browser end-to-end tests (once: uv run playwright install chromium)
 uv add <pkg>   /   uv add --dev <pkg>          # then mirror the dependency in requirements.txt
 ```
 
@@ -55,6 +56,7 @@ No linter/formatter is configured in `pyproject.toml`. `pythonpath = ["."]` is s
 ## Testing conventions
 
 - `tests/conftest.py` has an autouse fixture that strips every `Settings` field from the environment, points `ENV_FILE` at a temp file, sets `CACHE_ENABLED=false` (and `CACHE_DB` to a temp file), points `CHROMA_DIR` into `tmp_path`, and clears the `get_settings`, `tools.search._default_search` and `tools.cache._default_cache` caches. Tests that exercise the disk cache pass their own `DiskCache` or re-enable it via env. Any new `lru_cache`d factory that depends on settings must be cleared there too. Another autouse fixture replaces the search node's default web search (`agents.research.search._web_search`) with an offline stub, and one makes the reader's default page fetch (`agents.research.reader._read_page`) raise `FetchError`, so full-graph tests never hit the network.
+- End-to-end tests (`tests/e2e/`, marker `e2e`, excluded by default via `addopts`) start the stub API (`tests/e2e/stub_app.py`: the real `create_app` with offline research nodes; topic markers `[fail-planner]`, `[fail-run]`, `[empty]`, `[slow]` select a path) and the Streamlit UI as subprocesses with a clean env (no keys, empty `ENV_FILE`, tracing and cache off), then drive the UI with pytest-playwright. Use Streamlit `data-testid`s (`stMain`, `stSidebarNav`, `stAlertContentError`) and exact labels for locators. New UI flows get an e2e test.
 - Tests never hit the network: SDK clients are monkeypatched on their modules (e.g. `monkeypatch.setattr(tavily, "TavilyClient", Fake)`), which works because the imports inside the builders are lazy.
 
 ## Git workflow
