@@ -147,6 +147,24 @@ delete_report(thread_id)
 - Each collection records the embeddings model it was built with. Searching it with another model raises `EmbeddingsMismatchError`; ingest the report again to rebuild it with the new model.
 - Chroma's anonymized telemetry is switched off.
 
+### Grounded answers
+
+Answer a question from the report only, with citations, or say "I don't know":
+
+```python
+from kb.answer import answer_question
+
+answer = answer_question(thread_id, "How fast are EV sales growing?")
+answer.status      # "answered" or "not_found"
+answer.text        # "EV sales grew 40% in 2025 [1]."  (plain text: escape it when rendering)
+for c in answer.citations:   # what each number points to
+    print(c.number, c.section_title, c.source_urls)
+```
+
+- The LLM sees only the retrieved chunks (`RETRIEVER_K`, `RETRIEVER_MIN_SCORE`) and must cite them; a paragraph without a citation is dropped. Each citation number names the report section and the sources behind it, taken from the retrieved chunks, never from the model's text.
+- "I don't know: the report doesn't cover that." comes back (`status="not_found"`, with a `reason`) when no chunk clears the threshold (the LLM isn't called), when the model says the passages don't answer the question, or when none of its paragraphs cites a passage.
+- `answer.contexts` lists the retrieved chunks and their scores, for evaluation.
+
 ## Run the API
 
 ```bash
