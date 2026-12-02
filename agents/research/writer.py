@@ -110,7 +110,7 @@ _CALL_FAILED = "LLM call failed"
 _MALFORMED = "LLM returned"
 
 # A URL: scheme, "www.", or a bare domain followed by a path ("example.com/report").
-_URL = re.compile(r"https?://|www\.|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/", re.IGNORECASE)
+URL_PATTERN = re.compile(r"https?://|www\.|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/", re.IGNORECASE)
 
 
 class SectionDraft(BaseModel):
@@ -247,7 +247,7 @@ def check_paragraph(text: str, allowed_ids: set[str]) -> tuple[Claim | None, str
         return None, None
     if not clean:
         return None, "paragraph contains encoded markup; dropped"
-    if _URL.search(text):
+    if URL_PATTERN.search(text):
         return None, "paragraph contains a URL; dropped"
 
     cited: list[str] = []
