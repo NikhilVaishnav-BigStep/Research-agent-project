@@ -13,7 +13,9 @@ graph's own checkpointer, in the same SQLite file as the research runs
 (`CHECKPOINT_DB`) but with the analysis allowlist (`agents.analysis.state.checkpoint_serde`)
 and under thread `analysis:<thread_id>`, so they never mix with research checkpoints.
 `get` marks a result `stale` when the run's report has changed since (e.g. after
-feedback). Runs are tagged for LangSmith as module `analysis`.
+feedback) and, while a re-analysis is running, returns the last completed one. After
+each analysis only the thread's latest checkpoint is kept, so re-runs don't grow the
+file. Runs are tagged for LangSmith as module `analysis`.
 
 Errors (mapped by api/errors.py): unknown run -> RunNotFoundError; run not finished /
 nothing verified -> RunConflictError; the run is already being analysed ->
@@ -45,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 THREAD_PREFIX = "analysis:"
 MAX_ACTIVE_ANALYSES = 4  # each one makes several LLM calls and may run the local sentiment model
+BUSY_TIMEOUT_SECONDS = 30  # wait this long for the research checkpointer's write lock on CHECKPOINT_DB
 
 
 class AnalysisNotFoundError(LookupError):
@@ -128,9 +131,14 @@ class ReportAnalyses:
             )
             if previous.values:  # keep the earlier, complete analysis
                 self._graph.update_state(previous.config, None)
+                self._keep_latest(thread_id)
+            else:  # nothing to go back to: drop the half-done first run
+                self._graph.checkpointer.delete_thread(analysis_thread(thread_id))
             if mapped is not None:
                 raise mapped from exc
             raise
+        else:
+            self._keep_latest(thread_id)
         finally:
             self._release(thread_id)
         logger.info(
@@ -152,8 +160,8 @@ class ReportAnalyses:
             AnalysisNotFoundError: the run has no (complete) analysis yet.
         """
         self._runs.topic(thread_id)  # RunNotFoundError for an unknown run
-        snapshot = self._graph.get_state(thread_config(analysis_thread(thread_id)))
-        if not snapshot.values or snapshot.next:
+        snapshot = self._last_completed(thread_id)
+        if snapshot is None:
             raise AnalysisNotFoundError(thread_id)
         try:
             current = self._runs.verified_report(thread_id, purpose="analyse")
@@ -178,6 +186,41 @@ class ReportAnalyses:
 
     # ------------------------------------------------------------------ helpers
 
+    def _last_completed(self, thread_id: str) -> Any:
+        """The newest finished checkpoint of the run's analysis, or None.
+
+        While a re-analysis runs, the latest checkpoint is the unfinished new run, so
+        walk back to the last one with nothing left to do (the previous result).
+        """
+        history = self._graph.get_state_history(thread_config(analysis_thread(thread_id)))
+        try:
+            for snapshot in history:  # newest first
+                if snapshot.values and not snapshot.next:
+                    return snapshot
+            return None
+        finally:
+            history.close()  # releases the checkpointer's lock at once
+
+    def _keep_latest(self, thread_id: str) -> None:
+        """Delete every checkpoint of the run's analysis but the latest one.
+
+        Each analysis stores the whole report (page text included) in every checkpoint,
+        so without this the database grows with every re-run. Only the caller holding
+        the run's claim writes this thread, so nothing else is running on it. A failure
+        here is logged and ignored: the stored analysis is still correct.
+        """
+        saver = self._graph.checkpointer
+        if not isinstance(saver, SqliteSaver):
+            return
+        thread = analysis_thread(thread_id)
+        latest = self._graph.get_state(thread_config(thread)).config["configurable"]["checkpoint_id"]
+        try:
+            with saver.cursor() as cur:
+                for table in ("checkpoints", "writes"):
+                    cur.execute(f"DELETE FROM {table} WHERE thread_id = ? AND checkpoint_id != ?", (thread, latest))
+        except sqlite3.Error as exc:
+            logger.warning("analysis.prune_failed thread_id=%s error_type=%s", thread_id, type(exc).__name__)
+
     def _claim(self, thread_id: str) -> None:
         with self._lock:  # check-and-claim in one step: a concurrent request gets a 409
             if thread_id in self._active:
@@ -197,7 +240,10 @@ def _sqlite_saver(path: str | Path) -> SqliteSaver:
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     # check_same_thread=False is safe: SqliteSaver serialises access with its own lock.
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    # The research checkpointer writes the same file from its own connection; SqliteSaver
+    # turns on WAL, and the busy timeout makes a writer wait for the other instead of
+    # failing with "database is locked".
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=BUSY_TIMEOUT_SECONDS)
     return SqliteSaver(conn, serde=checkpoint_serde())
 
 

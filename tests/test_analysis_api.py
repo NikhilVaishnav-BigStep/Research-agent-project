@@ -5,10 +5,14 @@ stub verify); the analysis graph runs with the LLM nodes stubbed (sentiment) or 
 (recommendations) and the real source-sentiment node on conftest's offline model.
 """
 
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 
 from agents.analysis import stubs as analysis_stubs
+from agents.research.checkpoint import get_checkpointer
+from tests import test_feedback_api as feedback_api_tests
 from agents.analysis.state import RecommendationItem, Recommendations
 from api import analysis as analysis_mod
 from api.analysis import MAX_ACTIVE_ANALYSES, ReportAnalyses, analysis_thread
@@ -149,6 +153,42 @@ def test_too_many_analyses_is_429():
     assert response.status_code == 429 and error_of(response)["code"] == "TOO_MANY_RUNS"
 
 
+class Blocking:
+    """A recommendations node that waits for `release` once `block` is set."""
+
+    def __init__(self):
+        self.block = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, state):
+        if self.block:
+            self.entered.set()
+            assert self.release.wait(10), "the test never released the node"
+        return recommendations(state)
+
+
+def test_get_returns_the_previous_analysis_while_a_re_analysis_runs():
+    node = Blocking()
+    api = Api({"recommendations": node})
+    thread_id = api.finished()
+    first = api.analyse(thread_id).json()
+
+    node.block = True
+    rerun = threading.Thread(target=api.analyses.analyse, args=(thread_id,))
+    rerun.start()
+    try:
+        assert node.entered.wait(10)
+        response = api.get(thread_id)  # the new run is mid-way: its latest checkpoint is unfinished
+        assert response.status_code == 200, response.text
+        assert response.json() == first
+        assert api.analyse(thread_id).status_code == 409  # still claimed
+    finally:
+        node.release.set()
+        rerun.join(10)
+    assert api.get(thread_id).status_code == 200
+
+
 def test_the_claim_is_released_after_each_analysis():
     api = Api()
     thread_id = api.finished()
@@ -229,6 +269,65 @@ def test_analyses_survive_a_restart(tmp_path, monkeypatch):
     second = ReportAnalyses.from_checkpointer(setup.runs, analysis_mod._sqlite_saver(tmp_path / "a.sqlite"), NO_LLM)
     assert second.get(thread_id) == stored
     second.close()
+
+
+def checkpoint_rows(analyses, thread_id):
+    conn = analyses._graph.checkpointer.conn
+    thread = analysis_thread(thread_id)
+    return [conn.execute(f"SELECT COUNT(*) FROM {t} WHERE thread_id = ?", (thread,)).fetchone()[0] for t in ("checkpoints", "writes")]
+
+
+def test_only_the_latest_checkpoint_is_kept():
+    node = Switch()
+    api = Api({"recommendations": node})
+    thread_id = api.finished()
+
+    api.analyse(thread_id)
+    assert checkpoint_rows(api.analyses, thread_id)[0] == 1
+    second = api.analyse(thread_id).json()
+    assert checkpoint_rows(api.analyses, thread_id)[0] == 1
+
+    node.fail = ConnectionError("provider down")  # a failed re-run rolls back, then prunes
+    assert api.analyse(thread_id).status_code == 502
+    assert checkpoint_rows(api.analyses, thread_id)[0] == 1
+    assert api.get(thread_id).json() == second
+
+
+def test_failed_first_analysis_stores_nothing():
+    node = Switch()
+    node.fail = ConnectionError("provider down")
+    api = Api({"recommendations": node})
+    thread_id = api.finished()
+    assert api.analyse(thread_id).status_code == 502
+    assert checkpoint_rows(api.analyses, thread_id) == [0, 0]
+
+
+def test_research_and_analysis_write_the_same_file_at_once(tmp_path, monkeypatch):
+    """Two SqliteSaver connections on CHECKPOINT_DB: research runs and analyses at the
+    same time must not fail with "database is locked"."""
+    db = tmp_path / "checkpoints.sqlite"
+    monkeypatch.setattr(feedback_api_tests, "get_checkpointer", lambda _path: get_checkpointer(db))
+    setup = Setup(classified("replace_sources", 2))
+    analyses = ReportAnalyses.from_checkpointer(setup.runs, analysis_mod._sqlite_saver(db), NO_LLM)
+    thread_id = setup.finished()
+    errors: list[BaseException] = []
+
+    def keep_going(work):
+        def run():
+            try:
+                for _ in range(5):
+                    work()
+            except BaseException as exc:  # noqa: BLE001 - reported by the assert below
+                errors.append(exc)
+        return threading.Thread(target=run)
+
+    workers = [keep_going(setup.finished), keep_going(lambda: analyses.analyse(thread_id))]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(60)
+    analyses.close()
+    assert errors == []
 
 
 def test_from_settings_uses_the_checkpoint_file(tmp_path, monkeypatch):

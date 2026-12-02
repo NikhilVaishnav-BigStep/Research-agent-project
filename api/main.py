@@ -196,7 +196,7 @@ def create_app(
         return get_analyses(request).analyse(thread_id)
 
     @app.get("/analysis/{thread_id}", response_model=AnalysisResponse, responses=ANALYSIS_GET_ERRORS)
-    async def get_analysis(thread_id: str, request: Request) -> AnalysisResponse:
+    def get_analysis(thread_id: str, request: Request) -> AnalysisResponse:  # blocking SQLite reads: threadpool
         """The run's stored analysis; `stale` is true if the report changed since."""
         return get_analyses(request).get(thread_id)
 
