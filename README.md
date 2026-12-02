@@ -46,6 +46,8 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `CHROMA_DIR`        | `data/chroma`             | Chroma directory for the knowledge base, one collection per report (relative to project root) |
 | `RETRIEVER_K`       | `4`                       | Most chunks the retriever returns per question (1–50) |
 | `RETRIEVER_MIN_SCORE` | `0.5`                   | Lowest relevance score returned (cosine similarity, 0–1); tuned for bge-small |
+| `CHAT_DB`           | `data/chat.sqlite`        | SQLite file with each chat session's history (relative to project root) |
+| `CHAT_HISTORY_TURNS`| `4`                       | Earlier turns used to rewrite a follow-up into a standalone question (0–20) |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
@@ -164,6 +166,24 @@ for c in answer.citations:   # what each number points to
 - The LLM sees only the retrieved chunks (`RETRIEVER_K`, `RETRIEVER_MIN_SCORE`) and must cite them; a paragraph without a citation is dropped. Each citation number names the report section and the sources behind it, taken from the retrieved chunks, never from the model's text.
 - "I don't know: the report doesn't cover that." comes back (`status="not_found"`, with a `reason`) when no chunk clears the threshold (the LLM isn't called), when the model says the passages don't answer the question, or when none of its paragraphs cites a passage.
 - `answer.contexts` lists the retrieved chunks and their scores, for evaluation.
+
+### Chat with follow-up questions
+
+`chat()` adds conversation memory: each session belongs to one report and keeps its turns in `CHAT_DB`.
+
+```python
+from kb.chat import chat
+from kb.sessions import ChatSessions
+
+sessions = ChatSessions.from_settings()
+reply = chat(thread_id, "How fast are EV sales growing?", sessions=sessions)   # new session
+reply = chat(thread_id, "And in 2024?", sessions=sessions, session_id=reply.session_id)
+reply.standalone_question   # "How fast were EV sales growing in 2024?"
+reply.answer                # grounded answer with citations, or "I don't know"
+```
+
+- A follow-up is rewritten into a standalone question from the last `CHAT_HISTORY_TURNS` turns before it is searched and answered; the first question of a session is used as is. If the rewrite fails, the original question is used.
+- A session is bound to the report of its first turn; using it with another report raises `SessionConflictError`. A turn is stored only after an answer was produced.
 
 ## Run the API
 
