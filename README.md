@@ -43,6 +43,9 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `EMBEDDINGS_PROVIDER` | `huggingface`           | Knowledge-base embeddings: `huggingface` (local sentence-transformers) or `gemini` |
 | `HF_EMBEDDINGS_MODEL` | `BAAI/bge-small-en-v1.5` | Local embeddings model (downloaded on first use) |
 | `GEMINI_EMBEDDINGS_MODEL` | `gemini-embedding-001` | Gemini embeddings model (needs `GOOGLE_API_KEY`) |
+| `CHROMA_DIR`        | `data/chroma`             | Chroma directory for the knowledge base, one collection per report (relative to project root) |
+| `RETRIEVER_K`       | `4`                       | Most chunks the retriever returns per question (1–50) |
+| `RETRIEVER_MIN_SCORE` | `0.5`                   | Lowest relevance score returned (cosine similarity, 0–1); tuned for bge-small |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
@@ -118,6 +121,30 @@ vectors = embeddings.embed_documents([d.page_content for d in documents])
 - Chunk ids are `<section_id>#<n>`, so after a section is edited only its chunks change (`chunk_section(section, report.sources)`).
 - Claims stay whole where possible; a claim longer than a chunk is split at sentence ends, and every piece keeps its sources and inline `[S1]` markers.
 - The embeddings provider is swappable through config: `EMBEDDINGS_PROVIDER=huggingface` (local `BAAI/bge-small-en-v1.5`, no key, downloaded once, about 130 MB) or `gemini` (uses `GOOGLE_API_KEY`). Changing the model changes the vector space, so build the knowledge base again after switching.
+
+### Vector store and retriever
+
+Ingest a report into Chroma (one collection per report, in `CHROMA_DIR`), then search it:
+
+```python
+from kb.store import ingest_report, delete_report
+from kb.retriever import ReportRetriever, retrieve
+
+ingest_report(report, report_id=thread_id)   # chunk + embed + store; run again to replace it
+hits = retrieve(thread_id, "How fast are EV sales growing?")   # k / min score from config
+for chunk, score in hits:                    # most relevant first, score in [0, 1]
+    print(score, chunk.section_title, chunk.source_urls)
+retrieve(thread_id, "Who won the world cup?")   # [] -> "not in the knowledge base"
+
+retriever = ReportRetriever(report_id=thread_id, k=6, min_score=0.4)  # LangChain retriever
+docs = retriever.invoke("What subsidies exist?")   # Documents; metadata has "score"
+delete_report(thread_id)
+```
+
+- Ingesting the same `report_id` again replaces the whole collection: chunks of removed or edited sections are gone. Everything is embedded before Chroma is touched and the new version is built in a staging collection, so a failed ingest leaves the old version in place.
+- The score is the cosine similarity of question and chunk, clipped to 0–1 (`1 - cosine distance`). Only chunks with `score >= RETRIEVER_MIN_SCORE` come back, at most `RETRIEVER_K` of them. The default 0.5 fits bge-small (off-topic questions score about 0.25–0.45, matching chunks 0.65–0.8); another model needs its own threshold.
+- Each collection records the embeddings model it was built with. Searching it with another model raises `EmbeddingsMismatchError`; ingest the report again to rebuild it with the new model.
+- Chroma's anonymized telemetry is switched off.
 
 ## Run the API
 
