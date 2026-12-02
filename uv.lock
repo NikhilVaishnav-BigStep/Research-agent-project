@@ -4218,7 +4218,9 @@ dependencies = [
     { name = "sentence-transformers" },
     { name = "streamlit" },
     { name = "tavily-python" },
+    { name = "torch" },
     { name = "trafilatura" },
+    { name = "transformers" },
     { name = "uvicorn" },
 ]
 
@@ -4246,7 +4248,9 @@ requires-dist = [
     { name = "sentence-transformers", specifier = ">=6.3.0" },
     { name = "streamlit", specifier = ">=1.67.0" },
     { name = "tavily-python", specifier = ">=0.8.5" },
+    { name = "torch", specifier = ">=2.15.0" },
     { name = "trafilatura", specifier = ">=2.4.0" },
+    { name = "transformers", specifier = ">=5.24.1" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]
 

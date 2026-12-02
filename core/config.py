@@ -66,6 +66,13 @@ class Settings(BaseSettings):
     hf_embeddings_model: str = Field(default="BAAI/bge-small-en-v1.5", min_length=1)
     gemini_embeddings_model: str = Field(default="gemini-embedding-001", min_length=1)
 
+    # --- Per-source sentiment (T028) ---
+    # A local Hugging Face text-classification model (no key, downloaded once on first use)
+    # with negative/neutral/positive labels.
+    hf_sentiment_model: str = Field(default="cardiffnlp/twitter-roberta-base-sentiment-latest", min_length=1)
+    # false skips the node in the analysis graph (no ~500 MB download, no CPU time, no results).
+    source_sentiment_enabled: bool = True
+
     # --- Vector store and retriever for the knowledge base (T033) ---
     # One Chroma collection per report, persisted in this directory (relative paths are
     # resolved against the project root).

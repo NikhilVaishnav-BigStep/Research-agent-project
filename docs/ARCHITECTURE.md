@@ -275,25 +275,31 @@ safe:
                                          │
                               new_analysis_state(report)
                                          │
-          START ─▶ sentiment ─▶ recommendations ─▶ END
-                   (T027)        (T029)
-                   per-section   takeaways / opportunities /
-                   + overall     risks / next steps, each
-                   (LLM)         citing report section IDs (LLM)
+          START ─▶ sentiment ─▶ source_sentiment ─▶ recommendations ─▶ END
+                   (T027)        (T028)               (T029)
+                   per-section   per cited source     takeaways / opportunities /
+                   + overall     (local Hugging Face  risks / next steps, each
+                   (LLM)         model, no LLM)       citing report section IDs (LLM)
 ```
 
 * **sentiment** (`agents/analysis/sentiment.py`): one LLM call per written section,
   run in parallel, gives a label (positive / neutral / negative) and a short
   justification. One more call gives the overall label over those results, made only
   once every section has one.
+* **source_sentiment** (`agents/analysis/source_sentiment.py`): splits each cited
+  source's page text into passages, classifies them with a local Hugging Face model
+  (`HF_SENTIMENT_MODEL`, default cardiffnlp, ~500 MB download on first use, CPU) and
+  averages them into one label and score set per source. No LLM call; skipped entirely
+  with `SOURCE_SENTIMENT_ENABLED=false`. Results are keyed by source ID and record the
+  model, so switching models re-classifies.
 * **recommendations** (`agents/analysis/recommendations.py`): one LLM call over the
   whole report and its sentiments. Each section's text is clipped to 2000 characters
   (`MAX_SECTION_CHARS`), so the call stays within free-tier limits; for very long
   sections the recommendations rest on the start of the section. Every item must cite real report section IDs; items
   that can't be traced are dropped and logged, and the graph checks the result again
   (`Recommendations.check_sections`).
-* The node list is a plain `NODE_ORDER` tuple, so a new step such as per-source
-  sentiment (T028) is one more entry, with no routing changes.
+* The node list is a plain `NODE_ORDER` tuple, so a new step is one more entry, with
+  no routing changes (per-source sentiment, T028, was added this way).
 
 The compiled graph, generated from the code:
 
@@ -307,10 +313,12 @@ config:
 graph TD;
 	__start__([<p>__start__</p>]):::first
 	sentiment(sentiment)
+	source_sentiment(source_sentiment)
 	recommendations(recommendations)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> sentiment;
-	sentiment --> recommendations;
+	sentiment --> source_sentiment;
+	source_sentiment --> recommendations;
 	recommendations --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2
 	classDef first fill-opacity:0
@@ -328,11 +336,13 @@ module `analysis` in LangSmith.
 | `report`: the finished `Report` (input, read-only) | `topic`, `outline` |
 | `section_sentiments`: by section ID | `sections`, `sources`, `section_sources` |
 | `overall_sentiment` | `verification`, `rewrites` |
+| `source_sentiments`: by source ID (cited sources only) | |
 | `recommendations` | `feedback`, `changes`, `pending_change`, `version` |
 | `errors` | `errors` |
 
-Every analysis result points back into the `Report` by section ID. Nothing in the
-analysis state refers to the research run's working data.
+Every analysis result points back into the `Report`, by section ID (or, for source
+sentiments, by the ID of a source the report cites). Nothing in the analysis state
+refers to the research run's working data.
 
 ### Why analysis is a separate graph
 

@@ -21,6 +21,11 @@ Fields:
   longer in the report. A new invocation starts from `new_analysis_state`, which
   resets it (see there).
 * `overall_sentiment`: the overall label and justification (T027), or None.
+* `source_sentiments`: per-source sentiment (T028), keyed by `Source.id` for the
+  sources the report cites, merged by ID like `section_sentiments`. Each entry keeps
+  `text_hash` (`source_hash()` of the page text plus the model name and passage cap it
+  was computed with), so a re-run redoes only new or changed sources (or all of them
+  after a model switch) and drops sources the report no longer cites.
 * `recommendations`: takeaways, opportunities, risks and next steps (T029), or None.
   Every item names the report sections it rests on; `Recommendations.check_sections`
   rejects IDs that are not written sections of the report, and the graph runs it on
@@ -42,7 +47,7 @@ from typing_extensions import TypedDict
 
 from agents.research.state import ErrorRecord, append_items, merge_by_id
 from core.citations import strip_citations
-from core.models import Report, Section
+from core.models import Report, Section, Source
 
 SentimentLabel = Literal["positive", "neutral", "negative"]
 
@@ -84,6 +89,47 @@ class OverallSentiment(_Model):
     justification: str = Field(min_length=1)
 
 
+class SentimentScores(_Model):
+    """Probability of each label (a passage's, or the mean over a source's passages)."""
+
+    negative: float = Field(ge=0, le=1)
+    neutral: float = Field(ge=0, le=1)
+    positive: float = Field(ge=0, le=1)
+
+    def label(self) -> SentimentLabel:
+        """The most likely label (ties go to neutral, then negative)."""
+        order: tuple[SentimentLabel, ...] = ("neutral", "negative", "positive")
+        return max(order, key=lambda name: getattr(self, name))
+
+
+class SourceSentiment(_Model):
+    """Sentiment of one cited source's text (T028), from a local classifier model.
+
+    The source's page text is split into passages; each passage is classified, and the
+    source's `scores` are the mean over its passages, `label` their most likely label.
+    """
+
+    source_id: str = Field(min_length=1)
+    label: SentimentLabel
+    scores: SentimentScores
+    passages: int = Field(ge=1, description="Number of passages classified.")
+    passage_labels: dict[SentimentLabel, int] = Field(
+        default_factory=dict, description="How many passages got each label."
+    )
+    model: str = Field(default="", description="The classifier model that produced this result.")
+    text_hash: str = Field(
+        default="",
+        description="source_hash() of the classified text and settings; empty = unknown, so it is re-analysed.",
+    )
+
+
+def source_hash(source: Source, settings_key: str = "") -> str:
+    """sha256 hex of what decides a source's result: its page text plus `settings_key`
+    (the model name and passage cap). It differs when the page text changed or the
+    source would be classified differently, e.g. after switching `HF_SENTIMENT_MODEL`."""
+    return hashlib.sha256(f"{settings_key}\n{source.content}".encode()).hexdigest()
+
+
 class RecommendationItem(_Model):
     """One recommendation, traceable to the report sections it rests on."""
 
@@ -121,6 +167,7 @@ class AnalysisState(TypedDict):
     report: Report
     section_sentiments: Annotated[dict[str, SectionSentiment], merge_by_id]
     overall_sentiment: OverallSentiment | None
+    source_sentiments: Annotated[dict[str, SourceSentiment], merge_by_id]
     recommendations: Recommendations | None
     errors: Annotated[list[ErrorRecord], append_items]
 
@@ -137,6 +184,8 @@ CHECKPOINT_TYPES: tuple[tuple[str, str], ...] = (
     (__name__, "RecommendationItem"),
     (__name__, "Recommendations"),
     (__name__, "SectionSentiment"),
+    (__name__, "SentimentScores"),
+    (__name__, "SourceSentiment"),
 )
 
 
@@ -164,6 +213,7 @@ def new_analysis_state(report: Report) -> AnalysisState:
         report=report,
         section_sentiments=Overwrite({}),
         overall_sentiment=None,
+        source_sentiments=Overwrite({}),
         recommendations=None,
         errors=Overwrite([]),
     )

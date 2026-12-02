@@ -4,6 +4,8 @@ import pytest
 from langsmith.utils import get_env_var
 
 from core import config
+from agents.analysis import source_sentiment as source_sentiment_node
+from agents.analysis.state import SentimentScores
 from agents.research import reader as reader_node
 from agents.research import search as search_node
 from tools import cache, search
@@ -25,6 +27,16 @@ def offline_reader_node(monkeypatch):
         raise FetchError(f"network disabled in tests: {url}")
 
     monkeypatch.setattr(reader_node, "_read_page", offline)
+
+
+@pytest.fixture(autouse=True)
+def offline_sentiment_model(monkeypatch):
+    """The analysis graph's default source-sentiment node never downloads or loads the
+    Hugging Face model: its classifier calls every passage neutral."""
+    neutral = SentimentScores(negative=0.0, neutral=1.0, positive=0.0)
+    monkeypatch.setattr(
+        source_sentiment_node, "_load_classifier", lambda model_name: lambda passages: [neutral for _ in passages]
+    )
 
 
 @pytest.fixture(autouse=True)
