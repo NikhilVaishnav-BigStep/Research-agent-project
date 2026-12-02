@@ -154,26 +154,31 @@ def test_chat_ingest_ask_follow_up_and_new_conversation(page: Page):
     expect(page.get_by_text("The report is ready")).to_be_visible(timeout=RUN_SECONDS)
 
     open_page(page, "Chat")
-    main = page.get_by_test_id("stMain")
-    expect(main.get_by_text("Add the report to the knowledge base before asking")).to_be_visible()
+    # Page-wide lookups: on the Chat page, locators scoped to `stMain` find nothing
+    # (chat input and messages change the page layout), though the content is there.
+    expect(page.get_by_text("Add the report to the knowledge base before asking")).to_be_visible(timeout=RUN_SECONDS)
     page.get_by_role("button", name="Add the report to the knowledge base").click()
-    expect(main.get_by_text(re.compile(r"Added 2 sections \(\d+ passages\) to the knowledge base"))).to_be_visible(
+    expect(page.get_by_text(re.compile(r"Added 2 sections \(\d+ passages\) to the knowledge base"))).to_be_visible(
         timeout=RUN_SECONDS
     )
+    expect(page.get_by_role("button", name="Add the report again")).to_be_visible()
 
     ask(page, "How fast are sales growing?")
-    expect(main.get_by_text("The report covers this in Market overview")).to_be_visible(timeout=RUN_SECONDS)
-    # The citation chip: the section as a badge and its source as a link.
-    expect(main.get_by_text("Market overview", exact=True)).to_be_visible()
-    expect(main.get_by_role("link", name="EV market report")).to_have_attribute("href", "https://example.com/ev-market")
+    answer = page.get_by_role("group", name="Chat message from assistant")
+    expect(answer.get_by_text("The report covers this in Market overview")).to_be_visible(timeout=RUN_SECONDS)
+    # The citation chip: [1], the section as a badge and its source as a link.
+    expect(answer.get_by_text("Market overview", exact=True)).to_be_visible()
+    expect(answer.get_by_role("link", name="EV market report")).to_have_attribute("href", "https://example.com/ev-market")
 
     ask(page, "Any bread?")
-    expect(main.get_by_text("I don't know: the report doesn't cover that.")).to_be_visible(timeout=RUN_SECONDS)
-    expect(main.get_by_text("Nothing in the report matched the question closely enough.")).to_be_visible()
-    expect(main.get_by_text("How fast are sales growing?")).to_be_visible()  # the history stays
+    expect(page.get_by_text("I don't know: the report doesn't cover that.")).to_be_visible(timeout=RUN_SECONDS)
+    expect(page.get_by_text("Nothing in the report matched the question closely enough.")).to_be_visible()
+    user_turns = page.get_by_role("group", name="Chat message from user")
+    expect(user_turns).to_have_count(2)  # the history stays
+    expect(user_turns.first).to_have_text("How fast are sales growing?")
 
     page.get_by_role("button", name="New conversation").click()
-    expect(main.get_by_text("How fast are sales growing?")).to_have_count(0)
+    expect(page.get_by_role("group", name="Chat message from user")).to_have_count(0)
 
 
 def test_chat_needs_a_finished_report(page: Page):
