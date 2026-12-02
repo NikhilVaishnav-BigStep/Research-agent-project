@@ -47,6 +47,7 @@ from agents.research.approval import (
     thread_config,
 )
 from agents.research.checkpoint import get_checkpointer
+from agents.research.compile import compile_report
 from agents.research.graph import APPROVAL_NODE, NodeFn, build_research_graph
 from agents.research.planner import PlannerError
 from agents.research.state import Outline
@@ -124,6 +125,18 @@ def is_provider_error(exc: BaseException) -> bool:
     return any(cls.__module__.split(".")[0] in PROVIDER_PACKAGES for cls in type(exc).__mro__)
 
 
+def provider_failure(exc: BaseException) -> ProviderError | None:
+    """The API error for a provider failure (429 -> rate limited, 401/403 -> auth,
+    any other provider/network error -> ProviderError), or None if `exc` isn't one."""
+    if is_rate_limit_error(exc):
+        return ProviderRateLimitedError(retry_after_seconds(exc))
+    if is_auth_error(exc):
+        return ProviderAuthError()
+    if is_provider_error(exc):
+        return ProviderError(type(exc).__name__)
+    return None
+
+
 class ResearchRuns:
     """Starts runs, applies outline decisions, resumes and reads runs (one thread per run)."""
 
@@ -195,12 +208,9 @@ class ResearchRuns:
                 type(exc).__name__,
                 exc_info=not expected,
             )
-            if not expected and is_rate_limit_error(exc):
-                raise ProviderRateLimitedError(retry_after_seconds(exc)) from exc
-            if not expected and is_auth_error(exc):
-                raise ProviderAuthError() from exc
-            if not expected and is_provider_error(exc):
-                raise ProviderError(type(exc).__name__) from exc
+            mapped = None if expected else provider_failure(exc)
+            if mapped is not None:
+                raise mapped from exc
             raise
         finally:
             self._release(thread_id)
@@ -313,6 +323,42 @@ class ResearchRuns:
         return report, None
 
     # ------------------------------------------------------------------ helpers
+
+    def topic(self, thread_id: str) -> str:
+        """The run's topic.
+
+        Raises:
+            RunNotFoundError: unknown thread_id.
+        """
+        values = self._snapshot(thread_id).values
+        if not values:
+            raise RunNotFoundError(thread_id)
+        return values["topic"]
+
+    def verified_report(self, thread_id: str) -> Report:
+        """The finished run's report with only its verified sections (`compile_report`),
+        for the knowledge base (T036).
+
+        Raises:
+            RunNotFoundError: unknown thread_id.
+            RunConflictError: the run hasn't completed, its report failed citation
+                integrity, or no section was verified.
+        """
+        snapshot = self._snapshot(thread_id)
+        values = snapshot.values
+        if not values:
+            raise RunNotFoundError(thread_id)
+        status, _ = self._status(thread_id, snapshot)
+        if status != "completed":
+            raise RunConflictError(f"the run is {status.replace('_', ' ')}; only a completed run can be ingested")
+        try:
+            report = compile_report(values)
+        except ValueError as exc:  # pydantic ValidationError included: citation integrity
+            logger.error("kb.integrity_failed thread_id=%s error_type=%s", thread_id, type(exc).__name__)
+            raise RunConflictError("the run's report failed citation integrity; it can't be ingested") from exc
+        if not report.sections:
+            raise RunConflictError("the run has no verified sections to ingest")
+        return report
 
     def _snapshot(self, thread_id: str) -> StateSnapshot:
         return self._graph.get_state(thread_config(thread_id))

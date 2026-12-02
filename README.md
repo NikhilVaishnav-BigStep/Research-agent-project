@@ -235,6 +235,19 @@ curl http://127.0.0.1:8000/research/<thread_id>
 
 The report is checked for citation integrity before it is returned: if a claim cites a source the report does not hold, `report` is `null` and `error.code` is `INTEGRITY_FAILED` (status and outline are still returned; the details are in the server log). `GET /health` returns `{"status": "ok"}`.
 
+Then chat with the finished report (T036):
+
+```bash
+curl -X POST localhost:8000/kb/<thread_id>/ingest              # 200 {"report_id", "sections", "chunks", "embeddings"}
+curl -X POST localhost:8000/chat/<thread_id> -H 'content-type: application/json' \
+     -d '{"question": "How fast are EV sales growing?"}'        # 200, with a new session_id
+curl -X POST localhost:8000/chat/<thread_id> -H 'content-type: application/json' \
+     -d '{"question": "And in 2024?", "session_id": "<session_id>"}'   # follow-up in the same conversation
+```
+
+- Ingest works once the run is `completed` and puts in only its verified sections; call it again to replace the earlier version.
+- A chat reply has `answer` (plain text with citation numbers; escape it when rendering), `citations` (for each number: section and sources), `status` (`answered` or `not_found`, with `answer` "I don't know: the report doesn't cover that."), `reason` for `not_found`, and `standalone_question` (what a follow-up was rewritten to). Omit `session_id` to start a conversation; send the returned one with follow-ups. A session stays with the report it started on.
+
 At most 8 runs can execute at once (`MAX_ACTIVE_RUNS` in `api/runs.py`): a run counts while its planner runs (step 1) and from its outline decision until it finishes (step 2). Runs waiting for approval don't count. Beyond the cap, steps 1 and 2 return `429`.
 
 Every error response has the same body (`api/errors.py`); `fields` appears only on `422`:
@@ -249,18 +262,22 @@ Every error response has the same body (`api/errors.py`); `fields` appears only 
 |--------|-------------------------|------|
 | `404`  | `NOT_FOUND`             | Unknown `thread_id` (GET or outline decision) or unknown route |
 | `405`  | `METHOD_NOT_ALLOWED`    | Wrong HTTP method; see the `Allow` header |
-| `409`  | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one (already approved, running or finished) |
+| `409`  | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one (already approved, running or finished); ingesting a run that hasn't completed or has no verified section |
+| `409`  | `NOT_INGESTED`          | Chat about a run whose report hasn't been ingested yet (`POST /kb/{thread_id}/ingest` first) |
+| `409`  | `REINGEST_REQUIRED`     | The report was ingested with another embeddings model; ingest it again |
+| `409`  | `SESSION_CONFLICT`      | The chat `session_id` belongs to another report; omit it to start a new session |
 | `422`  | `VALIDATION_ERROR`      | Invalid body: for step 1 a missing, non-string, blank or > 500-character `topic`; for step 2 an unknown `decision`, `edit` without sections, `approve` with sections; unknown fields in either. `fields` gives each location and pydantic's reason, without the submitted value |
 | `429`  | `TOO_MANY_RUNS`         | 8 runs are already executing; try again later |
 | `500`  | `INTERNAL_ERROR`        | A bug; the traceback is in the server log |
 | `502`  | `PLANNER_ERROR`         | The planner returned an unusable outline after its retries |
+| `502`  | `ANSWER_ERROR`          | The chat LLM didn't return a usable answer |
 | `502`  | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
 | `503`  | `PROVIDER_RATE_LIMITED` | The LLM provider still answered `429` after `LLM_MAX_RETRIES` backoff retries; wait for `Retry-After` (the provider's value, else 60 s) |
 | `503`  | `PROVIDER_AUTH_FAILED`  | The LLM provider refused the key or account (`401`/`403`: bad key, API not enabled, region or billing); retrying won't help until it is fixed |
 | `503`  | `CONFIG_ERROR`          | A required API key is missing; the message names the variable (e.g. `GROQ_API_KEY`) |
 | other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
 
-Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 only (the planner runs inside the request). A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
+Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 (the planner runs inside the request) and from the ingest and chat routes. A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
 
 Treat the `code` values as the API contract: clients should branch on `code` (and `Retry-After`), not on `message`.
 
