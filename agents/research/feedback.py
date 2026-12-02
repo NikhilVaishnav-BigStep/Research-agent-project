@@ -114,7 +114,11 @@ def pending_feedback(state: ResearchState) -> Feedback | None:
 
 
 def route_start(state: ResearchState) -> str:
-    """Where a run starts: the feedback router if there is feedback to handle, else the planner."""
+    """Where a run starts: the feedback router if a planned report has feedback to handle,
+    else the planner. A new run (`new_research_state` input, so no outline) always plans,
+    even on a thread that still holds unhandled feedback from an earlier report."""
+    if state.get("outline") is None:
+        return "planner"
     if state.get("pending_change") is not None or pending_feedback(state) is not None:
         return ROUTER_NODE
     return "planner"

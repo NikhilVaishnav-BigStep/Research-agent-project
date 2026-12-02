@@ -46,7 +46,9 @@ When `sections` is replaced vs merged:
 
 * **Planning replaces.** The planner produces a whole new outline, so it returns
   `sections=Overwrite(outline.to_sections())` (and `section_sources=Overwrite({})`,
-  `verification=Overwrite({})`, `rewrites=Overwrite({})` so results of dropped sections go too). Otherwise sections from an older
+  `verification=Overwrite({})`, `rewrites=Overwrite({})` so results of dropped sections go too,
+  and `feedback=Overwrite([])`, `changes=Overwrite([])`, `pending_change=None`, since change
+  requests belong to the report they were made on). Otherwise sections from an older
   plan would survive a replan. It runs at the start of a run (and when the user
   edits the outline before approving it), before any section has content, so
   nothing is wiped. Replanning a report that already has written sections is a
