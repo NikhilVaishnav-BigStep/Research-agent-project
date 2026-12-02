@@ -40,7 +40,9 @@ failed (agents/research/rewrite.py).
 Verify loop (T015): a section rewritten by the writer keeps the claims verify kept
 before (`RewriteRequest.kept`) in front of the corrected ones. Those are not judged
 again; only the corrected claims are, and their verdicts (with `attempt` = the rewrite
-round) are appended to the section's earlier verdicts in `state["verification"]`. Programming errors
+round) are appended to the section's earlier verdicts in `state["verification"]`.
+Change flows (T019): during an add-subtopic / expand change, a target's claims from
+before the change (`ChangeRequest.base_claims`) are trusted the same way. Programming errors
 always propagate. `ConfigError` is raised before any call.
 
 Sections are checked in parallel on a `ContextThreadPoolExecutor`, so the LLM calls
@@ -58,6 +60,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables.config import ContextThreadPoolExecutor
 from pydantic import BaseModel, Field, ValidationError
 
+from agents.research import change_flows
 from agents.research.prompting import escape_attr, escape_text, one_line
 from agents.research.state import (
     CitationCheck,
@@ -336,9 +339,16 @@ def make_verify_node(llm: BaseChatModel | None = None, *, max_workers: int = MAX
             kept = request.kept
             return request if section.claims[: len(kept)] == kept else None
 
+        change = state.get("pending_change")
+
         def trusted(section: Section) -> int:
+            """Leading claims already verified: kept by a verify-loop rewrite (T015), or
+            the section's claims before an add-subtopic / expand change (T019)."""
             request = rewritten(section)
-            return len(request.kept) if request is not None else 0
+            if request is not None:
+                return len(request.kept)
+            base = change_flows.base_claims(change, section)
+            return len(base) if base is not None else 0
 
         def needs_llm(section: Section) -> bool:
             return any(

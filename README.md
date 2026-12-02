@@ -1,6 +1,6 @@
 # ResearchPilot
 
-A multi-agent research and insights platform: give it a topic and it plans, searches, reads and writes a cited research report, then lets you steer it, analyse it and chat with it. See [docs/Project_Brief.md](docs/Project_Brief.md) for the full brief.
+A multi-agent research and insights platform: give it a topic and it plans, searches, reads and writes a cited research report, then lets you steer it, analyse it and chat with it. See [docs/Project_Brief.md](docs/Project_Brief.md) for the full brief and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the agent graphs, state design and key decisions.
 
 ## Project layout
 
@@ -14,7 +14,7 @@ A multi-agent research and insights platform: give it a topic and it plans, sear
 | `ui/`     | Streamlit UI: research, report, analysis, chat and evaluation pages   |
 | `eval/`   | Evaluation: test topics, metrics, version comparison                  |
 | `tests/`  | Unit tests                                                            |
-| `docs/`   | Project documentation                                                 |
+| `docs/`   | Project documentation: [architecture](docs/ARCHITECTURE.md), per-ticket plans in `docs/plan/` |
 
 ## Setup
 
@@ -51,6 +51,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `CHAT_DB`           | `data/chat.sqlite`        | SQLite file with each chat session's history (relative to project root) |
 | `CHAT_HISTORY_TURNS`| `4`                       | Earlier turns used to rewrite a follow-up into a standalone question (0–20) |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
+| `LOW_TRUST_DOMAINS` | `reddit.com,quora.com,...` (forums and social sites) | Sites a "replace the weak sources" change treats as weak and doesn't use as replacements (comma-separated; covers subdomains) |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
 | `TAVILY_API_KEY`    | –                         | Tavily key; Tavily is skipped when empty     |

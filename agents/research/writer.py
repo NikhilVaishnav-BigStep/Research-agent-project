@@ -52,6 +52,14 @@ claims stay dropped). Every request is marked handled (`pending=False`), whateve
 the outcome. A failed rewrite never fails the run. A pass with queued rewrites does
 only those: `PLANNED` sections without a request are drafted on the next run.
 
+Change flows (T019): while the section-level update subgraph applies an add_subtopic
+or expand_section change (`state["pending_change"]`), a target still holding exactly
+its claims from before the change gets `extend_section` instead of a draft: new
+paragraphs (prompt `prompts/extend.md`, sources the kept claims don't cite first)
+appended after the kept ones, with the same checks. A malformed or empty extension
+leaves the section as it was; a provider error fails the update, which resumes from
+`pending_change` like any T018 update.
+
 Sections are drafted in parallel with LangChain's `ContextThreadPoolExecutor`, which
 copies the caller's context into each worker, so the LLM calls stay inside the run's
 callbacks and LangSmith trace (T043 system metrics count their calls and tokens).
@@ -83,7 +91,14 @@ from pydantic import BaseModel, Field, ValidationError
 from agents.research.prompting import escape_attr as _esc_attr
 from agents.research.prompting import escape_text as _esc
 from agents.research.prompting import one_line as _one_line
-from agents.research.state import ClaimVerification, ErrorRecord, ResearchState, RewriteRequest
+from agents.research import change_flows
+from agents.research.state import (
+    ChangeRequest,
+    ClaimVerification,
+    ErrorRecord,
+    ResearchState,
+    RewriteRequest,
+)
 from core.citations import rewrite_citations, strip_citations
 from core.config import PROJECT_ROOT
 from core.models import Claim, Section, SectionStatus, Source
@@ -93,6 +108,7 @@ logger = logging.getLogger(__name__)
 NODE_NAME = "writer"
 PROMPT_PATH = PROJECT_ROOT / "prompts" / "writer.md"
 REWRITE_PROMPT_PATH = PROJECT_ROOT / "prompts" / "rewrite.md"
+EXTEND_PROMPT_PATH = PROJECT_ROOT / "prompts" / "extend.md"
 MAX_WORKERS = 2  # sections drafted in parallel; kept low for free-tier rate limits
 # Sources given to the LLM per section, in search order. With the reader's 6,000-char
 # cap this bounds a prompt at ~36k chars (~9k tokens); search can return up to 20.
@@ -143,6 +159,22 @@ class RewriteDraft(BaseModel):
     )
 
 
+class ExtendDraft(BaseModel):
+    """New paragraphs for a section, for an add-subtopic or expand change (T019)."""
+
+    paragraphs: list[str] = Field(
+        default_factory=list,
+        description=(
+            "1-3 new paragraphs, each with inline citation markers such as [S1] or [S1, S3]."
+            " Empty if the passages support nothing new."
+        ),
+    )
+    gaps: list[str] = Field(
+        default_factory=list,
+        description="What the change asked for that the passages do not support, as short phrases.",
+    )
+
+
 class WriterError(Exception):
     """The LLM did not return a usable draft for a section."""
 
@@ -155,6 +187,11 @@ def load_system_prompt() -> str:
 @lru_cache
 def load_rewrite_prompt() -> str:
     return REWRITE_PROMPT_PATH.read_text(encoding="utf-8").strip()
+
+
+@lru_cache
+def load_extend_prompt() -> str:
+    return EXTEND_PROMPT_PATH.read_text(encoding="utf-8").strip()
 
 
 def readable_sources(state: ResearchState, section_id: str) -> list[Source]:
@@ -233,6 +270,27 @@ def build_rewrite_prompt(
     )
 
 
+def build_extend_prompt(
+    topic: str,
+    section: Section,
+    subtopics: Sequence[str],
+    sources: Sequence[Source],
+    change: ChangeRequest,
+) -> str:
+    """User message for an add-subtopic / expand change (T019): the writer's prompt plus
+    the section's current paragraphs (`<kept>`) and the change (`<change>`), escaped."""
+    kept = "\n".join(f"- {_esc(_one_line(c.text))}" for c in section.claims) or "- (none)"
+    if change.change_type == "add_subtopic":
+        detail = f"subtopic: {_esc(_one_line(change.subtopic))}"
+    else:
+        detail = f"request: {_esc(_one_line(change.instruction))}"
+    return (
+        build_prompt(topic, section, subtopics, sources)
+        + f"\n\n<kept>\n{kept}\n</kept>\n\n"
+        + f'<change type="{_esc_attr(change.change_type)}">\n{detail}\n</change>'
+    )
+
+
 def check_paragraph(text: str, allowed_ids: set[str]) -> tuple[Claim | None, str | None]:
     """Turn one drafted paragraph into a Claim, or explain why it is dropped.
 
@@ -272,8 +330,8 @@ def _draft(
     prompt: str,
     *,
     system: str | None = None,
-    schema: type[SectionDraft] | type[RewriteDraft] = SectionDraft,
-) -> SectionDraft | RewriteDraft:
+    schema: type[SectionDraft] | type[RewriteDraft] | type[ExtendDraft] = SectionDraft,
+) -> SectionDraft | RewriteDraft | ExtendDraft:
     messages = [SystemMessage(system or load_system_prompt()), HumanMessage(prompt)]
     try:
         result = llm.with_structured_output(schema).invoke(messages)
@@ -285,7 +343,7 @@ def _draft(
 
 
 def _check_draft(
-    draft: SectionDraft | RewriteDraft, sources: Sequence[Source], log: Callable[[str], None]
+    draft: SectionDraft | RewriteDraft | ExtendDraft, sources: Sequence[Source], log: Callable[[str], None]
 ) -> list[Claim]:
     """The draft's paragraphs that pass `check_paragraph`; drops and gaps are logged."""
     allowed = {s.id for s in sources}
@@ -389,6 +447,50 @@ def rewrite_section(
     return section.model_copy(update={"claims": claims, "status": SectionStatus.DRAFTED}), errors
 
 
+def extend_section(
+    llm: BaseChatModel,
+    topic: str,
+    section: Section,
+    subtopics: Sequence[str],
+    sources: Sequence[Source],
+    change: ChangeRequest,
+) -> tuple[Section | None, list[ErrorRecord]]:
+    """Add paragraphs to a section for an add_subtopic / expand_section change (T019).
+
+    The section's current claims stay first and are not rewritten; the new paragraphs
+    (prompt `prompts/extend.md`) go through the same checks as a first draft and must
+    not repeat a kept one. The section goes to `DRAFTED` so verify checks the new
+    paragraphs (it trusts the kept ones). Returns None (section unchanged) if no new
+    paragraph survives. Provider errors propagate.
+    """
+    errors: list[ErrorRecord] = []
+
+    def log(message: str) -> None:
+        errors.append(ErrorRecord(node=NODE_NAME, message=f"[{section.id}] {message}"))
+
+    prompt = build_extend_prompt(topic, section, subtopics, sources, change)
+    try:
+        draft = _draft(llm, prompt, system=load_extend_prompt(), schema=ExtendDraft)
+    except WriterError as exc:
+        log(f"{exc}; section kept as it was")
+        return None, errors
+
+    kept_texts = {_plain(claim.text) for claim in section.claims}
+    new_claims = []
+    for claim in _check_draft(draft, sources, log):
+        text = _plain(claim.text)
+        if text in kept_texts:
+            log("new paragraph repeats a kept one; dropped")
+        else:
+            kept_texts.add(text)
+            new_claims.append(claim)
+    if not new_claims:
+        log(f"{change.change_type} gave no cited paragraph; section kept as it was")
+        return None, errors
+    claims = [*section.claims, *new_claims]
+    return section.model_copy(update={"claims": claims, "status": SectionStatus.DRAFTED}), errors
+
+
 def _is_attempt_failure(entry: ErrorRecord) -> bool:
     """A failed LLM attempt: `[<section id>] LLM call failed ...` / `... LLM returned ...`."""
     detail = entry.message.split("] ", 1)[-1]
@@ -402,6 +504,15 @@ def _new_entries(state: ResearchState, errors: list[ErrorRecord]) -> list[ErrorR
     kept too (two dropped paragraphs are two entries)."""
     seen = {(e.node, e.message) for e in state.get("errors") or []}
     return [e for e in errors if _is_attempt_failure(e) or (e.node, e.message) not in seen]
+
+
+def _outcome(request: RewriteRequest | None, append: bool) -> str:
+    """What a job that could not run leaves behind, for the log."""
+    if append:
+        return "section kept as it was"
+    if request is not None:
+        return f"{len(request.rejected)} rejected claim(s) stay dropped"
+    return "section left unwritten"
 
 
 def make_writer_node(
@@ -427,25 +538,25 @@ def make_writer_node(
             for sid, request in (state.get("rewrites") or {}).items()
             if request.pending and sid in sections
         }
+        # An add-subtopic / expand change (T019) the update subgraph is applying.
+        change = state.get("pending_change")
         errors: list[ErrorRecord] = []
-        jobs: list[tuple[Section, list[Source], RewriteRequest | None]] = []
+        jobs: list[tuple[Section, list[Source], RewriteRequest | None, bool]] = []
         for section in sections.values():
             request = requests.get(section.id)
             # A verify-loop pass (rewrites queued) only rewrites; fresh drafts wait for the
             # next run, so the loop can't start new first rounds (T015).
-            if request is None and (requests or section.status != SectionStatus.PLANNED):
+            append = request is None and not requests and change_flows.is_append_job(change, section)
+            if request is None and not append and (requests or section.status != SectionStatus.PLANNED):
                 continue
             sources = readable_sources(state, section.id)
+            if append:
+                sources = change_flows.order_for_append(sources, section.claims)
             if not sources:
-                outcome = (
-                    "section left unwritten"
-                    if request is None
-                    else f"{len(request.rejected)} rejected claim(s) stay dropped"
-                )
-                message = f"[{section.id}] no readable sources; {outcome}"
+                message = f"[{section.id}] no readable sources; {_outcome(request, append)}"
                 errors.append(ErrorRecord(node=NODE_NAME, message=message))
                 continue
-            jobs.append((section, sources[:max_sources], request))
+            jobs.append((section, sources[:max_sources], request, append))
 
         written_sections: dict[str, Section] = {}
         if jobs:
@@ -453,10 +564,12 @@ def make_writer_node(
 
             model = llm if llm is not None else get_llm()
 
-            def run(job: tuple[Section, list[Source], RewriteRequest | None]):
-                section, sources, request = job
+            def run(job: tuple[Section, list[Source], RewriteRequest | None, bool]):
+                section, sources, request, append = job
                 topics = subtopics.get(section.id, [])
                 try:
+                    if append:
+                        return extend_section(model, state["topic"], section, topics, sources, change)
                     if request is None:
                         return write_section(model, state["topic"], section, topics, sources)
                     return rewrite_section(model, state["topic"], section, topics, sources, request)
@@ -469,20 +582,20 @@ def make_writer_node(
             with ContextThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
                 results = list(pool.map(run, jobs))
 
-            # Only first drafts can fail the run: a failed rewrite leaves the verified
-            # claims in place and its rejected claims dropped, which is a usable report.
-            if not requests and all(isinstance(r, Exception) for r in results):
+            # A provider error in a change flow (T019) fails the update, which then resumes
+            # from `pending_change` (T018). Otherwise only first drafts can fail the run:
+            # a failed rewrite leaves the verified claims in place, a usable report.
+            for (*_, append), result in zip(jobs, results, strict=True):
+                if append and isinstance(result, Exception):
+                    raise result
+            drafts_only = not requests and not any(append for *_, append in jobs)
+            if drafts_only and all(isinstance(r, Exception) for r in results):
                 raise results[0]  # nothing could be written: fail loudly
-            for (section, _, request), result in zip(jobs, results, strict=True):
+            for (section, _, request, append), result in zip(jobs, results, strict=True):
                 if isinstance(result, Exception):
-                    outcome = (
-                        "section left unwritten"
-                        if request is None
-                        else f"{len(request.rejected)} rejected claim(s) stay dropped"
-                    )
                     message = (
                         f"[{section.id}] {_CALL_FAILED} ({type(result).__name__}: {result});"
-                        f" {outcome}"
+                        f" {_outcome(request, append)}"
                     )
                     errors.append(ErrorRecord(node=NODE_NAME, message=message))
                     continue

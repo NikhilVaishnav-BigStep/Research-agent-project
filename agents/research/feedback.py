@@ -26,17 +26,19 @@ Flow, on the research graph itself (same thread, same state):
    `changes` with that status and changes nothing.
 2. **Update** (`update_sections`): runs the section-level update subgraph (search ->
    reader -> writer -> verify -> verify loop, the same node functions as the main
-   graph) on a sub-state that holds *only* the target sections, reset to `PLANNED`
-   with no sources found yet, plus the report's sources (so new sources continue the
+   graph) on a sub-state that holds *only* the target sections, prepared for the flow
+   (see below), plus the report's sources (so new sources continue the
    `S<n>` numbering and known URLs keep their IDs). Other sections are not in the
    sub-state, so nothing can re-search, rewrite or re-verify them. The results are
    merged back for the targets only; a target that doesn't come back `VERIFIED` with
-   claims keeps its previous version (logged, listed in `ChangeRequest.kept`).
+   claims, or comes back unchanged, keeps its previous version (logged, listed in `ChangeRequest.kept`).
    `version` goes up by one per change request that updated a section.
 
-This ticket re-runs the target sections as they are; the three change types get
-their own behaviour (new subtopic, more depth, other sources) in T019, on top of the
-classification and the subgraph here.
+Each change type has its own flow (T019, agents/research/change_flows.py):
+add_subtopic and expand_section keep a target's verified paragraphs and add new ones
+(new queries, new sources, only the new paragraphs verified); replace_sources redoes
+the target without its weak sources. `change_flows.prepare_change` builds the sub-state
+for the flow, and search, writer and verify read the change from `pending_change`.
 
 Failures: provider errors propagate (the run fails and can be resumed; the feedback
 stays unhandled, or the update re-runs from `pending_change`). Bugs always propagate.
@@ -56,6 +58,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy
 from pydantic import BaseModel, Field, ValidationError
 
+from agents.research import change_flows
 from agents.research.approval import thread_config
 from agents.research.prompting import escape_text, one_line
 from agents.research.rewrite import NODE_NAME as REWRITE_GATE
@@ -204,6 +207,9 @@ def classify_feedback(
         return request.model_copy(update={"change_type": decision.change_type, "status": "failed", "reason": why})
 
     subtopic = one_line(decision.subtopic) if decision.change_type == "add_subtopic" else ""
+    if decision.change_type == "add_subtopic" and not subtopic:
+        why = "no subtopic given"
+        return request.model_copy(update={"change_type": decision.change_type, "status": "failed", "reason": why})
     return request.model_copy(
         update={"change_type": decision.change_type, "section_ids": targets, "subtopic": subtopic, "reason": reason}
     )
@@ -258,17 +264,6 @@ def build_update_subgraph(
     return builder.compile(checkpointer=False, name="section_update")
 
 
-def _sub_state(state: ResearchState, targets: Sequence[str]) -> ResearchState:
-    """A fresh research state holding only `targets` (reset to planned) and all sources."""
-    outline = state["outline"]
-    entries = {entry.id: entry for entry in outline.sections}
-    sub = new_research_state(state["topic"])
-    sub["outline"] = Outline(topic=outline.topic, sections=[entries[sid] for sid in targets])
-    sub["sections"] = {sid: entries[sid].to_section() for sid in targets}
-    sub["sources"] = dict(state.get("sources") or {})
-    return sub
-
-
 def _written(section: Section | None) -> bool:
     return section is not None and section.status == SectionStatus.VERIFIED and bool(section.claims)
 
@@ -284,11 +279,14 @@ def make_update_node(subgraph: Any):
         known = {entry.id for entry in outline.sections} if outline else set()
         targets = [sid for sid in change.section_ids if sid in known and sid in state["sections"]]
 
-        result = subgraph.invoke(_sub_state(state, targets), config) if targets else None
-        errors: list[ErrorRecord] = list(result["errors"]) if result else []
+        prepared, sub, notes = change_flows.prepare_change(state, change, targets) if targets else (change, None, [])
+        result = subgraph.invoke(sub, config) if sub is not None else None
+        errors = [ErrorRecord(node=UPDATE_NODE, message=note) for note in notes]
+        errors += list(result["errors"]) if result else []
         update: dict[str, Any] = {"pending_change": None}
         updated: list[str] = []
         kept = [sid for sid in change.section_ids if sid not in targets]  # vanished since routing
+        append = change.change_type in change_flows.APPEND_TYPES
 
         if result is not None:
             before = state.get("sources") or {}
@@ -296,25 +294,38 @@ def make_update_node(subgraph: Any):
             if new_sources:
                 update["sources"] = new_sources
             sections, found, verdicts, rewrites = {}, {}, {}, {}
+            old_verdicts = state.get("verification") or {}
             for sid in targets:
                 section = result["sections"].get(sid)
-                if not _written(section):
+                if not _written(section) or section == state["sections"][sid]:
                     kept.append(sid)
-                    message = f"[{sid}] update gave no verified text; kept the previous version"
+                    message = f"[{sid}] the change gave no new verified text; kept the previous version"
                     errors.append(ErrorRecord(node=UPDATE_NODE, message=message))
                     continue
                 updated.append(sid)
                 sections[sid] = section
                 # None deletes the old entry (merge_by_id): the section starts afresh.
                 found[sid] = result["section_sources"].get(sid)
-                verdicts[sid] = result["verification"].get(sid)
+                verdict = result["verification"].get(sid)
+                if append and verdict is not None and sid in old_verdicts:
+                    # The kept claims' verdicts stay; the new paragraphs' follow as later
+                    # rounds (T019), so `attempt` keeps ordering the history.
+                    old = old_verdicts[sid].claims
+                    offset = max((c.attempt for c in old), default=-1) + 1
+                    new = [c.model_copy(update={"attempt": c.attempt + offset}) for c in verdict.claims]
+                    verdict = verdict.model_copy(update={"claims": [*old, *new]})
+                verdicts[sid] = verdict
                 rewrites[sid] = result["rewrites"].get(sid)
             if sections:
                 update.update(sections=sections, section_sources=found, verification=verdicts, rewrites=rewrites)
                 update["version"] = 1  # one report version per applied change request
+                outline = change_flows.updated_outline(state, change, updated)
+                if outline is not None:
+                    update["outline"] = outline
 
         status = "applied" if updated and not kept else "partial" if updated else "failed"
-        update["changes"] = [change.model_copy(update={"status": status, "updated": updated, "kept": kept})]
+        record = prepared.model_copy(update={"status": status, "updated": updated, "kept": kept, "base_claims": {}})
+        update["changes"] = [record]
         if errors:
             update["errors"] = errors
         logger.info("Change request %s: updated %s, kept %s", change.change_type, updated, kept)
