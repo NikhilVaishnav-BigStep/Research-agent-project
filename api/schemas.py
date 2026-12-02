@@ -16,7 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agents.research.state import ErrorRecord, Outline
+from agents.research.state import ChangeRequest, ErrorRecord, Outline
 from core.models import Report
 from kb.answer import AnswerStatus, Citation, NotFoundReason
 
@@ -154,4 +154,29 @@ class ChatResponse(BaseModel):
     answer: str
     citations: list[Citation]
     reason: NotFoundReason | None = None
+
+
+# --- Feedback on a finished report (T020) -------------------------------------------
+
+
+class FeedbackRequest(BaseModel):
+    """Body of `POST /research/{thread_id}/feedback`: one change request.
+
+    `section_id` (optional) fixes the target section; otherwise the router finds it
+    from the instruction ("Make section 3 more detailed").
+    """
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    instruction: str = Field(min_length=1, max_length=1000)
+    section_id: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class FeedbackResponse(BaseModel):
+    """Returned by `POST /research/{thread_id}/feedback`: how the request was handled and
+    the updated run (its `report` and `version`)."""
+
+    thread_id: str
+    change: ChangeRequest
+    run: RunResponse
 
