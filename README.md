@@ -11,7 +11,7 @@ A multi-agent research and insights platform: give it a topic and it plans, sear
 | `tools/`  | Agent tools: web search, page fetching, content extraction            |
 | `kb/`     | Knowledge base: chunking, embeddings, vector store, RAG chatbot       |
 | `api/`    | FastAPI backend: start a research run, poll its status and report     |
-| `ui/`     | User interface                                                        |
+| `ui/`     | Streamlit UI: research, report, analysis, chat and evaluation pages   |
 | `eval/`   | Evaluation: test topics, metrics, version comparison                  |
 | `tests/`  | Unit tests                                                            |
 | `docs/`   | Project documentation                                                 |
@@ -44,6 +44,9 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `HF_EMBEDDINGS_MODEL` | `BAAI/bge-small-en-v1.5` | Local embeddings model (downloaded on first use) |
 | `GEMINI_EMBEDDINGS_MODEL` | `gemini-embedding-001` | Gemini embeddings model (needs `GOOGLE_API_KEY`) |
 | `HF_SENTIMENT_MODEL` | `cardiffnlp/twitter-roberta-base-sentiment-latest` | Local per-source sentiment model (downloaded on first use; negative/neutral/positive labels) |
+| `CHROMA_DIR`        | `data/chroma`             | Chroma directory for the knowledge base, one collection per report (relative to project root) |
+| `RETRIEVER_K`       | `4`                       | Most chunks the retriever returns per question (1–50) |
+| `RETRIEVER_MIN_SCORE` | `0.5`                   | Lowest relevance score returned (cosine similarity, 0–1); tuned for bge-small |
 | `SEARCH_PROVIDERS`  | `tavily,ddgs`             | Search providers in fallback order: `tavily`, `ddgs` |
 | `SEARCH_TIMEOUT`    | `10`                      | Max seconds per provider before falling back |
 | `SEARCH_MAX_RETRIES`| `2`                       | Retries of a provider that answers 429, with exponential backoff, before falling back (0–10) |
@@ -56,6 +59,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `LANGSMITH_API_KEY` | –                         | Required when tracing is enabled             |
 | `LANGSMITH_PROJECT` | `research-pilot`          | LangSmith project name                       |
 | `APP_VERSION`       | `v1`                      | Version tag added to every traced run        |
+| `API_URL`           | `http://127.0.0.1:8000`   | Base URL of the API that the Streamlit UI calls |
 
 ## Using the LLM
 
@@ -119,6 +123,30 @@ vectors = embeddings.embed_documents([d.page_content for d in documents])
 - Chunk ids are `<section_id>#<n>`, so after a section is edited only its chunks change (`chunk_section(section, report.sources)`).
 - Claims stay whole where possible; a claim longer than a chunk is split at sentence ends, and every piece keeps its sources and inline `[S1]` markers.
 - The embeddings provider is swappable through config: `EMBEDDINGS_PROVIDER=huggingface` (local `BAAI/bge-small-en-v1.5`, no key, downloaded once, about 130 MB) or `gemini` (uses `GOOGLE_API_KEY`). Changing the model changes the vector space, so build the knowledge base again after switching.
+
+### Vector store and retriever
+
+Ingest a report into Chroma (one collection per report, in `CHROMA_DIR`), then search it:
+
+```python
+from kb.store import ingest_report, delete_report
+from kb.retriever import ReportRetriever, retrieve
+
+ingest_report(report, report_id=thread_id)   # chunk + embed + store; run again to replace it
+hits = retrieve(thread_id, "How fast are EV sales growing?")   # k / min score from config
+for chunk, score in hits:                    # most relevant first, score in [0, 1]
+    print(score, chunk.section_title, chunk.source_urls)
+retrieve(thread_id, "Who won the world cup?")   # [] -> "not in the knowledge base"
+
+retriever = ReportRetriever(report_id=thread_id, k=6, min_score=0.4)  # LangChain retriever
+docs = retriever.invoke("What subsidies exist?")   # Documents; metadata has "score"
+delete_report(thread_id)
+```
+
+- Ingesting the same `report_id` again replaces the whole collection: chunks of removed or edited sections are gone. Everything is embedded before Chroma is touched and the new version is built in a staging collection, so a failed ingest leaves the old version in place.
+- The score is the cosine similarity of question and chunk, clipped to 0–1 (`1 - cosine distance`). Only chunks with `score >= RETRIEVER_MIN_SCORE` come back, at most `RETRIEVER_K` of them. The default 0.5 fits bge-small (off-topic questions score about 0.25–0.45, matching chunks 0.65–0.8); another model needs its own threshold.
+- Each collection records the embeddings model it was built with. Searching it with another model raises `EmbeddingsMismatchError`; ingest the report again to rebuild it with the new model.
+- Chroma's anonymized telemetry is switched off.
 
 ## Run the API
 
@@ -200,6 +228,25 @@ Messages are fixed text, so provider responses, URLs and LLM output never reach 
 Treat the `code` values as the API contract: clients should branch on `code` (and `Retry-After`), not on `message`.
 
 **Migrating from the old error body:** before T022, errors were `{"detail": "..."}` (and FastAPI's list for `422`). Read `error.code` / `error.message` instead of `detail`, and `error.fields` instead of the `422` list. `RunResponse.error` changed from a string to the same `{code, message}` object.
+
+## Run the UI
+
+The Streamlit UI calls the API, so start both (two terminals):
+
+```bash
+uv run uvicorn api.main:app        # API on http://127.0.0.1:8000
+uv run streamlit run ui/app.py     # UI on http://localhost:8501
+```
+
+The UI finds the API through `API_URL` and needs no LLM or search keys itself. Run it from the project root so Streamlit reads `.streamlit/config.toml`, which keeps it on **localhost only** (`server.address = 127.0.0.1`; the API behind it has no authentication) and turns off usage statistics. Reports show only sections that passed verification. Pages:
+
+| Page       | What it does                                                                 |
+|------------|------------------------------------------------------------------------------|
+| Research   | Enter a topic, review and approve the planned outline, follow progress until the report is ready |
+| Report     | The report with clickable citations (each number opens its source) and a Markdown download; paste a run ID to open an earlier run |
+| Analysis   | Placeholder until T030                                                       |
+| Chat       | Placeholder until T037                                                       |
+| Evaluation | Placeholder until T044-T046                                                  |
 
 ## Contributing
 

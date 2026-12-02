@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "ResearchPilot: a multi-agent research & insights platform"
 requires-python = ">=3.11"
 dependencies = [
+    "chromadb>=1.5.9",
     "ddgs>=9.16.1",
     "fastapi>=0.165.0",
     "httpx>=0.29.0",
@@ -17,6 +18,7 @@ dependencies = [
     "pydantic-settings>=2.16.3",
     "python-dotenv>=1.2.4",
     "sentence-transformers>=6.3.0",
+    "streamlit>=1.67.0",
     "tavily-python>=0.8.5",
     "trafilatura>=2.4.0",
     "uvicorn>=0.55.0",
@@ -30,3 +32,9 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.uv]
+# chromadb requires onnxruntime only for its built-in default embedding function, which
+# this project never uses (kb/ passes its own embeddings). onnxruntime has no wheels for
+# CPython 3.15 yet, so it is skipped there; remove this once it does.
+override-dependencies = ["onnxruntime>=1.14.1; python_version < '3.15'"]

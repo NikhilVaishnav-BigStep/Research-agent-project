@@ -26,6 +26,8 @@ Output:
   not list is removed (it has no backing). A cited ID without a marker in the text is
   appended at the end of the paragraph, so every citation is visible.
 * **Reference list** = exactly the sources cited in the rendered text, in number order.
+* **Clickable citations** (`link_citations=True`, used by the UI): each number in a
+  marker links to its source, e.g. `\\[[1](https://...), [2](https://...)\\]`.
 * **Escaping:** claim text, titles and the topic are plain text (CLAUDE.md), so
   Markdown/HTML characters in them are backslash-escaped. A source page or a model
   can't inject a link, image, heading, HTML or LaTeX (`$`) into the report. Link
@@ -68,11 +70,12 @@ def _link_url(source: Source) -> str:
 
 
 class _Numbering:
-    """Citation numbers in order of first use."""
+    """Citation numbers in order of first use; with `urls`, each number links to its source."""
 
-    def __init__(self) -> None:
+    def __init__(self, urls: dict[str, str] | None = None) -> None:
         self.order: list[str] = []
         self._numbers: dict[str, int] = {}
+        self._urls = urls
 
     def __call__(self, source_id: str) -> int:
         if source_id not in self._numbers:
@@ -81,7 +84,10 @@ class _Numbering:
         return self._numbers[source_id]
 
     def marker(self, ids: list[str]) -> str:
-        return "[" + ", ".join(str(self(i)) for i in ids) + "]"
+        if self._urls is None:
+            return "[" + ", ".join(str(self(i)) for i in ids) + "]"
+        # Outer brackets escaped so they stay literal text around the links.
+        return "\\[" + ", ".join(f"[{self(i)}]({self._urls[i]})" for i in ids) + "\\]"
 
 
 def render_claim(claim: Claim, numbering: _Numbering) -> str:
@@ -115,9 +121,13 @@ def render_reference(number: int, source: Source) -> str:
     return f"{number}. [{title}]({_link_url(source)}) ({domain}), retrieved {retrieved}"
 
 
-def render_markdown(report: Report) -> str:
-    """The report as Markdown: title, sections in report order, then the reference list."""
-    numbering = _Numbering()
+def render_markdown(report: Report, *, link_citations: bool = False) -> str:
+    """The report as Markdown: title, sections in report order, then the reference list.
+
+    With `link_citations=True`, every citation number links to its source's URL.
+    """
+    urls = {sid: _link_url(source) for sid, source in report.sources.items()} if link_citations else None
+    numbering = _Numbering(urls)
     blocks = [f"# {escape_markdown(report.topic)}"]
     for section in report.sections:
         blocks.append(f"## {escape_markdown(section.title)}")

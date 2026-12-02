@@ -24,6 +24,7 @@ ENV_FILE = PROJECT_ROOT / ".env"
 
 DEFAULT_CHECKPOINT_DB = Path("data/checkpoints.sqlite")
 DEFAULT_CACHE_DB = Path("data/cache.sqlite")
+DEFAULT_CHROMA_DIR = Path("data/chroma")
 
 LLMProvider = Literal["groq", "gemini"]
 EmbeddingsProvider = Literal["huggingface", "gemini"]
@@ -69,6 +70,18 @@ class Settings(BaseSettings):
     # with negative/neutral/positive labels.
     hf_sentiment_model: str = Field(default="cardiffnlp/twitter-roberta-base-sentiment-latest", min_length=1)
 
+    # --- Vector store and retriever for the knowledge base (T033) ---
+    # One Chroma collection per report, persisted in this directory (relative paths are
+    # resolved against the project root).
+    chroma_dir: Path = DEFAULT_CHROMA_DIR
+    retriever_k: int = Field(default=4, ge=1, le=50, description="Most chunks the retriever returns per query.")
+    retriever_min_score: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Chunks scoring below this (cosine similarity, 0-1) are not returned.",
+    )
+
     # --- Web search ---
     # Providers tried in order; the next one is used when one fails or returns nothing.
     # In .env: comma-separated, e.g. SEARCH_PROVIDERS=tavily,ddgs
@@ -105,6 +118,13 @@ class Settings(BaseSettings):
     # System version tagged on every run, so runs can be compared in LangSmith (e.g. v1 vs v2).
     app_version: str = Field(default="v1", min_length=1)
 
+    # --- Streamlit UI ---
+    api_url: str = Field(
+        default="http://127.0.0.1:8000",
+        pattern=r"^https?://\S+$",
+        description="Base URL of the ResearchPilot API (api/main.py) that the UI calls.",
+    )
+
     @field_validator("search_providers", mode="before")
     @classmethod
     def _split_search_providers(cls, value: object) -> object:
@@ -135,6 +155,10 @@ class Settings(BaseSettings):
     def cache_db_path(self) -> Path:
         """Absolute path of the disk cache (same rules as `checkpoint_db_path`)."""
         return _resolve_db_path(self.cache_db, DEFAULT_CACHE_DB)
+
+    def chroma_dir_path(self) -> Path:
+        """Absolute path of the Chroma directory (same rules as `checkpoint_db_path`)."""
+        return _resolve_db_path(self.chroma_dir, DEFAULT_CHROMA_DIR)
 
     def embeddings_model_for(self, provider: EmbeddingsProvider) -> str:
         """Return the configured embeddings model name for `provider`."""

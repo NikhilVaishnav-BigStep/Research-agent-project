@@ -50,6 +50,8 @@ def isolated_env(monkeypatch, tmp_path):
     # turns it on, so tests never read or write data/cache.sqlite.
     monkeypatch.setenv("CACHE_ENABLED", "false")
     monkeypatch.setenv("CACHE_DB", str(tmp_path / "cache.sqlite"))
+    # Likewise the knowledge base's Chroma directory (T033): never data/chroma.
+    monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "chroma"))
     config.get_settings.cache_clear()
     search._default_search.cache_clear()
     cache._default_cache.cache_clear()
