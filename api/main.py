@@ -9,6 +9,8 @@ Run it locally (one worker, default 127.0.0.1 bind):
     curl -i -X POST localhost:8000/research/<thread_id>/outline \\
          -H 'content-type: application/json' -d '{"decision": "approve"}'   # 202, running
     curl localhost:8000/research/<thread_id>                  # status + report
+    curl -X POST localhost:8000/research/<thread_id>/feedback \\
+         -H 'content-type: application/json' -d '{"instruction": "Make section 2 more detailed"}'
 
 Runs pause after the planner until the outline is approved or edited (T017). They are
 stored in the SQLite checkpoint file (`CHECKPOINT_DB`), so a paused run survives a
@@ -32,6 +34,7 @@ from agents.research.approval import OutlineDecision
 from api.errors import (
     CHAT_ERRORS,
     DECIDE_ERRORS,
+    FEEDBACK_ERRORS,
     GET_ERRORS,
     INGEST_ERRORS,
     START_ERRORS,
@@ -43,6 +46,8 @@ from api.schemas import (
     ChatRequest,
     ChatResponse,
     DecisionResponse,
+    FeedbackRequest,
+    FeedbackResponse,
     IngestResponse,
     ResearchRequest,
     RunResponse,
@@ -120,6 +125,18 @@ def create_app(runs: ResearchRuns | None = None, kb: ReportKnowledgeBase | None 
         background_tasks.add_task(runs.resume, thread_id, decision)
         response.headers["Location"] = f"/research/{thread_id}"
         return DecisionResponse(thread_id=thread_id, status="running")
+
+    @app.post(
+        "/research/{thread_id}/feedback",
+        response_model=FeedbackResponse,
+        responses=FEEDBACK_ERRORS,
+    )
+    def give_feedback(thread_id: str, body: FeedbackRequest, request: Request) -> FeedbackResponse:
+        """Apply a change request to the completed report ("Make section 3 more detailed",
+        "Replace the weak sources in section 2") and return the updated run. Only the
+        affected sections are re-researched; the request waits until they are done."""
+        run, change = get_runs(request).feedback(thread_id, body.instruction, body.section_id)
+        return FeedbackResponse(thread_id=thread_id, change=change, run=run)
 
     @app.get("/research/{thread_id}", response_model=RunResponse, responses=GET_ERRORS)
     async def get_research(thread_id: str, request: Request) -> RunResponse:

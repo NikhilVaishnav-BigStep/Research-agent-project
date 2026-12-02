@@ -235,6 +235,17 @@ curl http://127.0.0.1:8000/research/<thread_id>
 
 The report is checked for citation integrity before it is returned: if a claim cites a source the report does not hold, `report` is `null` and `error.code` is `INTEGRITY_FAILED` (status and outline are still returned; the details are in the server log). `GET /health` returns `{"status": "ok"}`.
 
+Once the run is `completed`, ask for changes to the report (T018/T020); only the affected sections are re-researched, and the call returns when they are done:
+
+```bash
+curl -X POST localhost:8000/research/<thread_id>/feedback -H 'content-type: application/json' \
+     -d '{"instruction": "Make section 2 more detailed"}'     # 200 {"thread_id", "change", "run"}
+```
+
+- `change` says how the request was handled: `change_type` (`add_subtopic`, `expand_section`, `replace_sources` or `unsupported`), the target `section_ids`, `status` (`applied`, `partial`, `failed` or `unsupported`) and which sections were `updated` or `kept`. `run` is the updated run (`report`, `version` +1 when a section changed), as `GET /research/{thread_id}` returns it from then on.
+- Add `"section_id"` to fix the target section; otherwise it is found from the instruction ("section 3").
+- A run that is still waiting for its outline, running, or failed gets `409`. If the update fails (e.g. a provider error), the run goes back to its previous report, still `completed`, and the same request can be sent again.
+
 Then chat with the finished report (T036):
 
 ```bash
@@ -262,7 +273,7 @@ Every error response has the same body (`api/errors.py`); `fields` appears only 
 |--------|-------------------------|------|
 | `404`  | `NOT_FOUND`             | Unknown `thread_id` (GET or outline decision) or unknown route |
 | `405`  | `METHOD_NOT_ALLOWED`    | Wrong HTTP method; see the `Allow` header |
-| `409`  | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one (already approved, running or finished); ingesting a run that hasn't completed or has no verified section |
+| `409`  | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one (already approved, running or finished); ingesting a run that hasn't completed or has no verified section; feedback for a run that isn't completed or is already executing |
 | `409`  | `NOT_INGESTED`          | Chat about a run whose report hasn't been ingested yet (`POST /kb/{thread_id}/ingest` first) |
 | `409`  | `REINGEST_REQUIRED`     | The report was ingested with another embeddings model; ingest it again |
 | `409`  | `SESSION_CONFLICT`      | The chat `session_id` belongs to another report; omit it to start a new session |
@@ -277,7 +288,7 @@ Every error response has the same body (`api/errors.py`); `fields` appears only 
 | `503`  | `CONFIG_ERROR`          | A required API key is missing; the message names the variable (e.g. `GROQ_API_KEY`) |
 | other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
 
-Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 (the planner runs inside the request) and from the ingest and chat routes. A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
+Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from step 1 (the planner runs inside the request), from feedback requests, and from the ingest and chat routes. A provider failure later in the run (search, writer, verify run in the background) ends the run as `failed` with `error.code` `RUN_FAILED`; the cause is in the server log.
 
 Treat the `code` values as the API contract: clients should branch on `code` (and `Retry-After`), not on `message`.
 

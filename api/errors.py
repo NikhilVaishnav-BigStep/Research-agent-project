@@ -10,7 +10,7 @@ Every non-2xx response has this body (`fields` only for 422):
 |--------|-------------------------|------|
 | 404    | `NOT_FOUND`             | Unknown `thread_id` or route |
 | 405    | `METHOD_NOT_ALLOWED`    | Wrong HTTP method for the route |
-| 409    | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one; ingesting a run that hasn't completed or has no verified section |
+| 409    | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one; ingesting a run that hasn't completed or has no verified section; feedback for a run that isn't completed (or is already executing) |
 | 409    | `NOT_INGESTED`          | Chat about a run whose report isn't in the knowledge base yet (`POST /kb/{id}/ingest` first) |
 | 409    | `REINGEST_REQUIRED`     | The report's knowledge base was built with another embeddings model |
 | 409    | `SESSION_CONFLICT`      | The chat `session_id` belongs to another report |
@@ -25,10 +25,12 @@ Every non-2xx response has this body (`fields` only for 422):
 | 503    | `CONFIG_ERROR`          | A required setting (e.g. an API key) is missing |
 | other  | `HTTP_ERROR`            | Any other HTTP error raised by the framework itself (none expected today) |
 
-Provider errors are classified while a run starts (`POST /research`, the planner) and in
-the knowledge-base routes (`POST /kb/{id}/ingest`: embeddings; `POST /chat/{id}`: LLM and
-embeddings). Research nodes after the planner run in the background: a failure there
-ends the run with `RunResponse.error` `RUN_FAILED`, whatever the cause.
+Provider errors are classified while a run starts (`POST /research`, the planner), while
+a change request runs (`POST /research/{id}/feedback`, which also rolls the run back to
+its previous report), and in the knowledge-base routes (`POST /kb/{id}/ingest`:
+embeddings; `POST /chat/{id}`: LLM and embeddings). Research nodes after the planner
+run in the background: a failure there ends the run with `RunResponse.error`
+`RUN_FAILED`, whatever the cause.
 
 Messages are fixed text (or our own exception messages): provider exceptions can carry
 URLs, response bodies or LLM output, so their details go to the server log only. 422
@@ -97,6 +99,7 @@ DECIDE_ERRORS = error_responses(404, 409, 422, 429, 500)  # POST /research/{id}/
 GET_ERRORS = error_responses(404, 422, 500)  # GET /research/{id}
 INGEST_ERRORS = error_responses(404, 409, 422, 500, 502, 503)  # POST /kb/{id}/ingest
 CHAT_ERRORS = error_responses(404, 409, 422, 500, 502, 503)  # POST /chat/{id}
+FEEDBACK_ERRORS = error_responses(404, 409, 422, 429, 500, 502, 503)  # POST /research/{id}/feedback
 
 
 def error_response(
