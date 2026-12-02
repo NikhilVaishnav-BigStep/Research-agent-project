@@ -78,11 +78,14 @@ def run_version(
     *,
     thread_id: str | None = None,
     overrides: Mapping[str, Any] | None = None,
-    graph: Any = None,
 ) -> ResearchState:
     """Run `topic` through `version`'s research graph (no outline approval) and return
     the final state. The run is traced as module `research` with the version name as
     its `version` tag, so the two versions' traces and system metrics stay apart.
+
+    The graph is always built here from `version` (`research_graph(version, overrides)`),
+    so the tag can't name a version the graph wasn't built for; `overrides` replace other
+    nodes (e.g. offline nodes in tests), never the version's own.
 
     Raises:
         ValueError: Unknown version or empty topic.
@@ -92,8 +95,8 @@ def run_version(
     from agents.research.state import new_research_state
     from core.tracing import run_config
 
+    research_nodes(version)  # unknown version: fail before building anything
     state = new_research_state(topic)
-    graph = graph or research_graph(version, overrides)
-    research_nodes(version)  # validates the name even when a graph is passed in
+    graph = research_graph(version, overrides)
     config = run_config("research", topic=state["topic"], thread_id=thread_id or str(uuid.uuid4()), version=version)
     return graph.invoke(state, config=config)

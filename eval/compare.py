@@ -116,14 +116,17 @@ def _number(text: str | None) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def load_results(path: str | Path) -> Results:
-    """Results by topic: every numeric column, per topic. If a topic has several rows
-    (e.g. a failed run and its rerun), the last one counts. A BOM (Excel) and unnamed
-    columns (a pandas index) are ignored.
+def load_results(path: str | Path, *, extra_metrics: Sequence[str] = ()) -> Results:
+    """Results by topic: the METRICS columns (plus `extra_metrics`), per topic. Other
+    columns (ids, attempt numbers, seeds, a pandas index, ...) are ignored even when
+    numeric, so they never show up as metrics. If a topic has several rows (e.g. a
+    failed run and its rerun), the last one counts. A BOM (Excel) is ignored.
 
     Raises:
         ValueError: The file has no topic id column, or no rows.
+        csv.Error: The file is not valid CSV (e.g. a NUL byte).
     """
+    wanted = set(METRICS) | {m.strip() for m in extra_metrics if m.strip()}
     with Path(path).open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         fields = [c.strip() for c in reader.fieldnames or []]
@@ -139,8 +142,7 @@ def load_results(path: str | Path) -> Results:
             results[topic] = {
                 column: number
                 for column, text in row.items()
-                if column and column != id_column and not column.startswith("Unnamed")
-                and (number := _number(text)) is not None
+                if column in wanted and (number := _number(text)) is not None
             }
     if not results:
         raise ValueError(f"{path}: no result rows")
@@ -165,8 +167,12 @@ class MetricComparison(BaseModel):
 
     @property
     def delta(self) -> float | None:
-        """mean_a - mean_b."""
-        return None if self.mean_a is None or self.mean_b is None else self.mean_a - self.mean_b
+        """mean_a - mean_b at the precision the means are shown with, so Δ and the
+        winner (decided on the same rounded means) can never disagree."""
+        if self.mean_a is None or self.mean_b is None:
+            return None
+        digits = _DECIMALS.get(self.unit, 2)
+        return round(round(self.mean_a, digits) - round(self.mean_b, digits), digits)
 
 
 class Comparison(BaseModel):
@@ -406,20 +412,27 @@ def render_markdown(comparison: Comparison, *, title: str = "Version comparison"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m eval.compare", description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(
+        prog="python -m eval.compare",
+        description="Compare two system versions on the test set: table, charts and findings.",
+    )
     parser.add_argument("results_a", type=Path, help="results CSV of version A (e.g. eval/results/with-verify.csv)")
     parser.add_argument("results_b", type=Path, help="results CSV of version B (e.g. eval/results/without-verify.csv)")
     parser.add_argument("--labels", nargs=2, metavar=("A", "B"), help="names to show (default: the file names)")
+    parser.add_argument(
+        "--extra-metrics", nargs="*", default=[], metavar="COLUMN",
+        help="other numeric columns to compare as metrics (no known direction)",
+    )
     parser.add_argument(
         "--out", type=Path, default=PROJECT_ROOT / "eval" / "results" / "comparison.md", help="Markdown report path"
     )
     args = parser.parse_args(argv)
     label_a, label_b = args.labels or (args.results_a.stem, args.results_b.stem)
     try:
-        comparison = compare(
-            load_results(args.results_a), load_results(args.results_b), label_a=label_a, label_b=label_b
+        comparison = compare_files(
+            args.results_a, args.results_b, extra_metrics=args.extra_metrics, label_a=label_a, label_b=label_b
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, csv.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -430,9 +443,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def compare_files(path_a: str | Path, path_b: str | Path, **labels: str) -> Comparison:
+def compare_files(
+    path_a: str | Path, path_b: str | Path, *, extra_metrics: Sequence[str] = (), **labels: str
+) -> Comparison:
     """`compare(load_results(a), load_results(b), ...)`."""
-    return compare(load_results(path_a), load_results(path_b), **labels)
+    return compare(
+        load_results(path_a, extra_metrics=extra_metrics), load_results(path_b, extra_metrics=extra_metrics), **labels
+    )
 
 
 __all__ = [

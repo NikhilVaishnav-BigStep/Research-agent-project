@@ -174,7 +174,7 @@ B_ROWS = [
 def comparison(tmp_path):
     a = write_csv(tmp_path / "with-verify.csv", A_ROWS)
     b = write_csv(tmp_path / "without-verify.csv", B_ROWS, id_column="id")
-    return cmp.compare_files(a, b, label_a="with verify", label_b="without verify")
+    return cmp.compare_files(a, b, extra_metrics=["custom_score"], label_a="with verify", label_b="without verify")
 
 
 def test_compare_covers_every_metric_over_shared_topics(comparison):
@@ -291,28 +291,76 @@ def test_empty_report_leaves_citation_metrics_blank():
     assert row == {"citation_validity": None, "groundedness": None, "hallucination_rate": None}
 
 
-def test_run_version_tags_the_run_with_the_version():
-    from eval.versions import run_version
+def test_run_version_tags_the_run_with_the_graph_it_built(monkeypatch):
+    """Review (#48): the graph is always built from the version it is tagged with."""
+    import eval.versions as versions
 
     seen = {}
 
     class Spy:
+        def __init__(self, version, overrides):
+            seen["built"] = (version, overrides)
+
         def invoke(self, state, config=None):
             seen.update(config)
             return state
 
-    run_version(WITHOUT_VERIFY, TOPIC, thread_id="eval-b-1", graph=Spy())
+    monkeypatch.setattr(versions, "research_graph", Spy)
+    versions.run_version(WITHOUT_VERIFY, TOPIC, thread_id="eval-b-1", overrides={"planner": "p"})
+    assert seen["built"] == (WITHOUT_VERIFY, {"planner": "p"})
     assert seen["metadata"]["version"] == WITHOUT_VERIFY and f"version:{WITHOUT_VERIFY}" in seen["tags"]
     assert seen["metadata"]["thread_id"] == "eval-b-1" and seen["metadata"]["module"] == "research"
+    with pytest.raises(TypeError):
+        versions.run_version(WITHOUT_VERIFY, TOPIC, graph=object())  # no way to pass a mismatched graph
     with pytest.raises(ValueError, match="unknown version"):
-        run_version("v1", TOPIC, graph=Spy())
+        versions.run_version("v1", TOPIC)
 
 
-def test_command_line_writes_the_report(tmp_path, capsys):
-    a = write_csv(tmp_path / "with-verify.csv", A_ROWS)
-    b = write_csv(tmp_path / "without-verify.csv", B_ROWS)
-    out = tmp_path / "out" / "cmp.md"
-    assert cmp.main([str(a), str(b), "--out", str(out)]) == 0
-    assert out.read_text().startswith("# with-verify vs without-verify")
-    assert "report:" in capsys.readouterr().out
-    assert cmp.main([str(a), str(tmp_path / "missing.csv"), "--out", str(out)]) == 1
+@pytest.mark.parametrize(
+    ("a", "b", "delta", "winner"),
+    [(0.804, 0.796, "±0.00", "tie"), (0.805, 0.804, "+0.01", "a"), (0.796, 0.804, "±0.00", "tie")],
+)
+def test_delta_and_winner_always_agree(a, b, delta, winner):
+    """Review (#48): Δ is the difference of the shown means, like the winner."""
+    c = cmp.compare({"t": {"groundedness": a}}, {"t": {"groundedness": b}})
+    g = c.metric("groundedness")
+    assert g.winner == winner
+    line = next(x for x in cmp.findings(c) if x.startswith("Groundedness"))
+    assert f"({delta}, higher is better)" in line
+    row = next(r for r in cmp.render_markdown(c).splitlines() if r.startswith("| Groundedness |"))
+    assert f"| {delta} |" in row
+
+
+def test_non_metric_columns_are_ignored(tmp_path):
+    """Review (#48): ids, attempts, seeds and index columns are not metrics."""
+    path = tmp_path / "r.csv"
+    path.write_text(",topic_id,id,attempt,seed,run,groundedness,custom\n0,t1,7,2,42,3,0.5,9\n")
+    assert cmp.load_results(path) == {"t1": {"groundedness": 0.5}}
+    assert cmp.load_results(path, extra_metrics=["custom"]) == {"t1": {"groundedness": 0.5, "custom": 9.0}}
+
+
+def test_malformed_csv_is_a_clean_error(tmp_path, capsys):
+    """Review (#48): a file the csv module rejects gives `error:` and exit 1, not a traceback."""
+    import csv
+
+    good = write_csv(tmp_path / "a.csv", A_ROWS)
+    bad = tmp_path / "b.csv"
+    bad.write_text("topic_id,groundedness\nev-india," + "x" * (csv.field_size_limit() + 1) + "\n")
+    with pytest.raises(csv.Error):
+        cmp.load_results(bad)
+    assert cmp.main([str(good), str(bad), "--out", str(tmp_path / "o.md")]) == 1
+    assert capsys.readouterr().err.startswith("error:")
+
+
+def test_cli_works_without_docstrings():
+    """Review (#48): `python -OO` strips docstrings; the CLI must not depend on them."""
+    import subprocess
+    import sys
+
+    from core.config import PROJECT_ROOT
+
+    done = subprocess.run(
+        [sys.executable, "-OO", "-m", "eval.compare", "--help"], cwd=PROJECT_ROOT, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    assert "Compare two system versions" in done.stdout
