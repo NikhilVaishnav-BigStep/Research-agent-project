@@ -1,9 +1,8 @@
 """System versions to compare (T045): the research graph with and without verify.
 
-    from eval.versions import research_graph
+    from eval.versions import run_version
 
-    graph = research_graph("without-verify")          # version B
-    result = run_research(case["topic"], graph=graph)
+    state = run_version("without-verify", case["topic"], thread_id="eval-b-ev-india")  # version B
 
 Brief, Module 4: compare at least two versions of the system, e.g. "with/without a
 verification step". The versions differ only in their research graph:
@@ -16,8 +15,11 @@ verification step". The versions differ only in their research graph:
   verdict is recorded, so the verify loop never runs either. Everything else (planner,
   search, reader, writer and their prompts and models) is the same.
 
-The eval runner (T044, `python -m eval.run --version <name>`) builds each version's
-graph with `research_graph(name)`; `eval.compare` then compares the two results files.
+The eval runner (T044, `python -m eval.run --version <name>`) runs each topic with
+`run_version(name, topic)` (or builds the graph with `research_graph(name)`), using the
+version names here, and writes `eval/results/<name>.csv`; `eval.compare` then compares
+the two files. `run_version` tags the LangSmith run with the version name (instead of
+`APP_VERSION`), so A and B runs can be told apart in the traces and the system metrics.
 """
 
 from collections.abc import Callable, Mapping
@@ -50,11 +52,6 @@ VERSIONS: dict[str, Mapping[str, Callable[..., dict[str, Any]]]] = {
     WITHOUT_VERIFY: {"verify": skip_verify},
 }
 
-DESCRIPTIONS: dict[str, str] = {
-    WITH_VERIFY: "verify checks every claim against its sources; unsupported claims get one rewrite, then are dropped",
-    WITHOUT_VERIFY: "drafted claims go into the report unchecked",
-}
-
 
 def research_nodes(version: str, overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The node overrides for `version`, plus `overrides` (e.g. offline nodes in tests).
@@ -73,3 +70,30 @@ def research_graph(version: str, overrides: Mapping[str, Any] | None = None, **b
     from agents.research.graph import build_research_graph
 
     return build_research_graph(research_nodes(version, overrides), **build_kwargs)
+
+
+def run_version(
+    version: str,
+    topic: str,
+    *,
+    thread_id: str | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    graph: Any = None,
+) -> ResearchState:
+    """Run `topic` through `version`'s research graph (no outline approval) and return
+    the final state. The run is traced as module `research` with the version name as
+    its `version` tag, so the two versions' traces and system metrics stay apart.
+
+    Raises:
+        ValueError: Unknown version or empty topic.
+    """
+    import uuid
+
+    from agents.research.state import new_research_state
+    from core.tracing import run_config
+
+    state = new_research_state(topic)
+    graph = graph or research_graph(version, overrides)
+    research_nodes(version)  # validates the name even when a graph is passed in
+    config = run_config("research", topic=state["topic"], thread_id=thread_id or str(uuid.uuid4()), version=version)
+    return graph.invoke(state, config=config)

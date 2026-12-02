@@ -48,6 +48,9 @@ class Metric(BaseModel):
     group: Literal["Report quality", "System"]
     better: Direction | None
     unit: Literal["score", "rubric", "seconds", "count", "usd"] = "score"
+    # Computed from another metric (hallucination rate = 1 - groundedness): shown in the
+    # table, but not counted again in the findings summary.
+    derived: bool = False
 
 
 # Known metric columns, in table order. Any other numeric column is compared too, with
@@ -55,7 +58,7 @@ class Metric(BaseModel):
 METRICS: dict[str, Metric] = {
     "citation_validity": Metric(label="Citation validity", group="Report quality", better="higher"),
     "groundedness": Metric(label="Groundedness", group="Report quality", better="higher"),
-    "hallucination_rate": Metric(label="Hallucination rate", group="Report quality", better="lower"),
+    "hallucination_rate": Metric(label="Hallucination rate", group="Report quality", better="lower", derived=True),
     "coverage": Metric(label="Coverage", group="Report quality", better="higher"),
     "source_diversity": Metric(label="Source diversity", group="Report quality", better="higher"),
     "structure": Metric(label="Structure & readability (1-5)", group="Report quality", better="higher", unit="rubric"),
@@ -82,9 +85,12 @@ def metric_row(*, citation: Any = None, report: Any = None, system: Any = None) 
     `eval.system_metrics.RunMetrics`. Column names match METRICS."""
     row: dict[str, float | None] = {}
     if citation is not None:
-        row["citation_validity"] = citation.citation_validity.score
-        row["groundedness"] = citation.groundedness.score
-        row["hallucination_rate"] = citation.groundedness.hallucination_rate
+        # An empty report scores 0 with a 0 hallucination rate; as data that would make
+        # a version that drops everything "win" on hallucinations, so it is left blank.
+        validity, grounded = citation.citation_validity, citation.groundedness
+        row["citation_validity"] = validity.score if validity.total else None
+        row["groundedness"] = grounded.score if grounded.total else None
+        row["hallucination_rate"] = grounded.hallucination_rate if grounded.total else None
     if report is not None:
         row["coverage"] = report.coverage.score
         row["source_diversity"] = report.diversity.score
@@ -111,33 +117,34 @@ def _number(text: str | None) -> float | None:
 
 
 def load_results(path: str | Path) -> Results:
-    """Results by topic: every numeric column, per topic. Several rows for one topic
-    (e.g. a resumed run) are averaged.
+    """Results by topic: every numeric column, per topic. If a topic has several rows
+    (e.g. a failed run and its rerun), the last one counts. A BOM (Excel) and unnamed
+    columns (a pandas index) are ignored.
 
     Raises:
         ValueError: The file has no topic id column, or no rows.
     """
-    with Path(path).open(newline="", encoding="utf-8") as f:
+    with Path(path).open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
-        fields = reader.fieldnames or []
+        fields = [c.strip() for c in reader.fieldnames or []]
+        reader.fieldnames = fields
         id_column = next((c for c in ID_COLUMNS if c in fields), None)
         if id_column is None:
             raise ValueError(f"{path}: no topic id column (one of {list(ID_COLUMNS)})")
-        sums: dict[str, dict[str, list[float]]] = {}
+        results: Results = {}
         for row in reader:
             topic = (row.get(id_column) or "").strip()
             if not topic:
                 continue
-            values = sums.setdefault(topic, {})
-            for column, text in row.items():
-                if column == id_column or column is None:
-                    continue
-                number = _number(text)
-                if number is not None:
-                    values.setdefault(column, []).append(number)
-    if not sums:
+            results[topic] = {
+                column: number
+                for column, text in row.items()
+                if column and column != id_column and not column.startswith("Unnamed")
+                and (number := _number(text)) is not None
+            }
+    if not results:
         raise ValueError(f"{path}: no result rows")
-    return {topic: {m: sum(v) / len(v) for m, v in metrics.items()} for topic, metrics in sums.items()}
+    return results
 
 
 # --- comparing -----------------------------------------------------------------------------
@@ -153,6 +160,8 @@ class MetricComparison(BaseModel):
     mean_b: float | None
     topics: int  # topics with a value in both versions
     winner: Literal["a", "b", "tie"] | None  # None: no direction, or not in both
+    wins_a: int = 0  # topics where A is better (at display precision)
+    wins_b: int = 0
 
     @property
     def delta(self) -> float | None:
@@ -177,11 +186,28 @@ def _mean(values: Sequence[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+_DECIMALS = {"score": 2, "rubric": 2, "seconds": 1, "count": 0, "usd": 4}
+
+
+def _better(x: float | None, y: float | None, meta: Metric) -> Literal["a", "b", "tie"] | None:
+    """Which of A (x) and B (y) is better, at the precision the values are shown with."""
+    if x is None or y is None or meta.better is None:
+        return None
+    digits = _DECIMALS[meta.unit]
+    diff = round(x, digits) - round(y, digits)
+    if abs(diff) < 10 ** -(digits + 3):
+        return "tie"
+    return "a" if (diff > 0) == (meta.better == "higher") else "b"
+
+
 def compare(a: Results, b: Results, *, label_a: str = "A", label_b: str = "B") -> Comparison:
     """Compare two versions on the topics both ran.
 
     Each metric's means are taken over the topics where both versions have a value, so
-    a topic one version failed doesn't skew the difference.
+    a topic one version failed doesn't skew the difference (no such topic: no means).
+    A version wins a metric only if the means differ at the precision they are shown
+    with; `wins_a` / `wins_b` count the topics each version wins, so a small average gap
+    on a few noisy judge scores can be read for what it is.
 
     Raises:
         ValueError: The two files share no topic.
@@ -199,16 +225,15 @@ def compare(a: Results, b: Results, *, label_a: str = "A", label_b: str = "B") -
         pairs = {t: (a[t].get(name), b[t].get(name)) for t in topics}
         per_topic[name] = pairs
         both = [(x, y) for x, y in pairs.values() if x is not None and y is not None]
-        mean_a = _mean([x for x, _ in both]) if both else _mean([x for x, _ in pairs.values() if x is not None])
-        mean_b = _mean([y for _, y in both]) if both else _mean([y for _, y in pairs.values() if y is not None])
-        winner = None
-        if both and meta.better is not None:
-            diff = round(mean_a - mean_b, 4)
-            winner = "tie" if diff == 0 else ("a" if (diff > 0) == (meta.better == "higher") else "b")
+        mean_a = _mean([x for x, _ in both])
+        mean_b = _mean([y for _, y in both])
+        winner = _better(mean_a, mean_b, meta) if both else None
+        topic_winners = [_better(x, y, meta) for x, y in both]
         metrics.append(
             MetricComparison(
                 name=name, label=meta.label, group=meta.group, better=meta.better, unit=meta.unit,
                 mean_a=mean_a, mean_b=mean_b, topics=len(both), winner=winner,
+                wins_a=topic_winners.count("a"), wins_b=topic_winners.count("b"),
             )
         )
     return Comparison(
@@ -240,6 +265,7 @@ def _fmt(value: float | None, unit: str) -> str:
 def _signed(value: float | None, unit: str) -> str:
     if value is None:
         return "n/a"
+    value = round(value, _DECIMALS.get(unit, 2))  # the sign follows what is shown
     text = _fmt(abs(value), unit)
     return ("+" if value > 0 else "-" if value < 0 else "±") + text
 
@@ -255,13 +281,14 @@ def findings(comparison: Comparison) -> list[str]:
     metric with a known direction."""
     a, b = comparison.label_a, comparison.label_b
     quality = [m for m in comparison.metrics if m.group == "Report quality" and m.winner is not None]
+    counted = [m for m in quality if not METRICS.get(m.name, Metric(label="", group="System", better=None)).derived]
     system = [m for m in comparison.metrics if m.group == "System" and m.winner is not None]
     lines: list[str] = []
 
-    if quality:
-        wins_a = [m.label for m in quality if m.winner == "a"]
-        wins_b = [m.label for m in quality if m.winner == "b"]
-        summary = f"Report quality: {a} is better on {len(wins_a)} of {len(quality)} metrics"
+    if counted:
+        wins_a = [m.label for m in counted if m.winner == "a"]
+        wins_b = [m.label for m in counted if m.winner == "b"]
+        summary = f"Report quality: {a} is better on {len(wins_a)} of {len(counted)} metrics"
         summary += f" ({', '.join(wins_a)})" if wins_a else ""
         summary += f", {b} on {len(wins_b)}" + (f" ({', '.join(wins_b)})" if wins_b else "") + "."
         lines.append(summary)
@@ -273,7 +300,8 @@ def findings(comparison: Comparison) -> list[str]:
         verdict = "no difference" if m.winner == "tie" else f"{a if m.winner == 'a' else b} is better"
         lines.append(
             f"{m.label}: {a} {_fmt(m.mean_a, m.unit)} vs {b} {_fmt(m.mean_b, m.unit)}"
-            f" ({_signed(m.delta, m.unit)}, {m.better} is better): {verdict}."
+            f" ({_signed(m.delta, m.unit)}, {m.better} is better): {verdict}"
+            f" (per topic: {a} {m.wins_a}, {b} {m.wins_b} of {m.topics})."
         )
     if comparison.only_a or comparison.only_b:
         lines.append(
@@ -295,8 +323,8 @@ def _mermaid_label(text: str) -> str:
     return '"' + re.sub(r'["\[\]\n]', " ", text).strip() + '"'
 
 
-def _series(values: Sequence[float | None]) -> str:
-    return "[" + ", ".join(f"{v:.3f}" if v is not None else "0" for v in values) + "]"
+def _series(values: Sequence[float]) -> str:
+    return "[" + ", ".join(f"{v:.3f}" for v in values) + "]"
 
 
 def render_markdown(comparison: Comparison, *, title: str = "Version comparison") -> str:
@@ -312,17 +340,18 @@ def render_markdown(comparison: Comparison, *, title: str = "Version comparison"
         "",
         "## Metrics",
         "",
-        f"| Metric | Group | Better when | A: {_cell(a)} | B: {_cell(b)} | Δ (A − B) | n | Better |",
-        "|---|---|---|---|---|---|---|---|",
+        f"| Metric | Group | Better when | A: {_cell(a)} | B: {_cell(b)} | Δ (A − B) | n | Topics won (A / B) | Better |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for m in comparison.metrics:
         better = {"a": a, "b": b, "tie": "tie"}.get(m.winner or "", "–")
+        wins = f"{m.wins_a} / {m.wins_b}" if m.better is not None and m.topics else "–"
         out.append(
             f"| {_cell(m.label)} | {m.group} | {m.better or '–'} | {_fmt(m.mean_a, m.unit)} | {_fmt(m.mean_b, m.unit)}"
-            f" | {_signed(m.delta, m.unit)} | {m.topics} | {_cell(better)} |"
+            f" | {_signed(m.delta, m.unit)} | {m.topics} | {wins} | {_cell(better)} |"
         )
 
-    charted = [comparison.metric(n) for n in QUALITY_SCORES if comparison.metric(n) is not None]
+    charted = [m for n in QUALITY_SCORES if (m := comparison.metric(n)) is not None and m.topics]
     if charted:
         out += [
             "",
@@ -339,8 +368,9 @@ def render_markdown(comparison: Comparison, *, title: str = "Version comparison"
             f"    line {_series([m.mean_b for m in charted])}",
             "```",
         ]
-    grounded = comparison.per_topic.get("groundedness")
-    if grounded:
+    grounded = comparison.per_topic.get("groundedness") or {}
+    shown = [t for t in comparison.topics if t in grounded and None not in grounded[t]]  # no gaps drawn as 0
+    if shown:
         out += [
             "",
             f"Groundedness per topic. Bars: A ({a}); line: B ({b}).",
@@ -348,10 +378,10 @@ def render_markdown(comparison: Comparison, *, title: str = "Version comparison"
             "```mermaid",
             "xychart-beta",
             '    title "Groundedness per topic"',
-            "    x-axis [" + ", ".join(_mermaid_label(t) for t in comparison.topics) + "]",
+            "    x-axis [" + ", ".join(_mermaid_label(t) for t in shown) + "]",
             '    y-axis "groundedness" 0 --> 1',
-            f"    bar {_series([grounded[t][0] for t in comparison.topics])}",
-            f"    line {_series([grounded[t][1] for t in comparison.topics])}",
+            f"    bar {_series([grounded[t][0] for t in shown])}",
+            f"    line {_series([grounded[t][1] for t in shown])}",
             "```",
         ]
 
@@ -367,7 +397,8 @@ def render_markdown(comparison: Comparison, *, title: str = "Version comparison"
             ]
             out.append(f"| {_cell(topic)} | " + " | ".join(cells) + " |")
 
-    out += ["", "## Findings", ""] + [f"- {line}" for line in findings(comparison)]
+    lines = findings(comparison) or ["No metric with a known direction has values for both versions."]
+    out += ["", "## Findings", ""] + [f"- {line}" for line in lines]
     return "\n".join(out) + "\n"
 
 

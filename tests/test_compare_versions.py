@@ -195,11 +195,17 @@ def test_compare_covers_every_metric_over_shared_topics(comparison):
 
 def test_findings_summarize_quality_and_cost(comparison):
     lines = cmp.findings(comparison)
-    assert lines[0].startswith("Report quality: with verify is better on 3 of 4 metrics")
-    assert "without verify on 1 (Coverage)" in lines[0]
+    # Hallucination rate is 1 - groundedness: in the table, not counted twice here.
+    assert lines[0] == (
+        "Report quality: with verify is better on 2 of 3 metrics (Citation validity, Groundedness),"
+        " without verify on 1 (Coverage)."
+    )
     assert lines[1].startswith("Cost of with verify compared with without verify, per topic: latency per run +17.5 s")
     assert "total tokens +3,500 (+47%)" in lines[1]
-    assert "Groundedness: with verify 0.93 vs without verify 0.65 (+0.28, higher is better): with verify is better." in lines
+    assert (
+        "Groundedness: with verify 0.93 vs without verify 0.65 (+0.28, higher is better): with verify is better"
+        " (per topic: with verify 2, without verify 0 of 2)." in lines
+    )
     assert lines[-1].startswith("Not compared (results for one version only): with verify: only-in-a")
 
 
@@ -235,9 +241,71 @@ def test_bad_inputs_are_clear_errors(tmp_path):
         cmp.compare({"a": {"x": 1.0}}, {"b": {"x": 1.0}})
 
 
-def test_duplicate_rows_for_a_topic_are_averaged(tmp_path):
+def test_last_row_for_a_topic_counts(tmp_path):
+    """A failed run and its rerun: the rerun counts, not an average of both."""
     path = write_csv(tmp_path / "r.csv", [{"id": "t", "groundedness": 0.4}, {"id": "t", "groundedness": 0.8}])
-    assert cmp.load_results(path) == {"t": {"groundedness": pytest.approx(0.6)}}
+    assert cmp.load_results(path) == {"t": {"groundedness": 0.8}}
+
+
+def test_bom_and_unnamed_columns_are_ignored(tmp_path):
+    path = tmp_path / "excel.csv"
+    path.write_text(",topic_id,groundedness\n0,t1,0.5\n", encoding="utf-8-sig")
+    assert cmp.load_results(path) == {"t1": {"groundedness": 0.5}}
+    path.write_text("Unnamed: 0,topic_id,groundedness\n0,t1,0.5\n")
+    assert cmp.load_results(path) == {"t1": {"groundedness": 0.5}}
+
+
+def test_metric_without_a_shared_topic_has_no_means_or_winner():
+    c = cmp.compare({"t1": {"groundedness": 0.9}, "t2": {}}, {"t1": {}, "t2": {"groundedness": 0.1}})
+    g = c.metric("groundedness")
+    assert (g.mean_a, g.mean_b, g.delta, g.topics, g.winner) == (None, None, None, 0, None)
+    md = cmp.render_markdown(c)
+    assert "```mermaid" not in md  # nothing to chart: no zeros drawn for missing values
+    assert "No metric with a known direction has values for both versions." in md
+
+
+def test_per_topic_chart_leaves_out_topics_missing_a_value():
+    c = cmp.compare(
+        {"t1": {"groundedness": 0.9}, "t2": {"groundedness": 0.8}}, {"t1": {"groundedness": 0.5}, "t2": {}}
+    )
+    md = cmp.render_markdown(c)
+    assert 'x-axis ["t1"]' in md and "bar [0.900]" in md and "line [0.500]" in md
+
+
+def test_winner_needs_a_difference_that_shows():
+    c = cmp.compare({"t": {"groundedness": 0.801, "llm_calls": 12.4}}, {"t": {"groundedness": 0.799, "llm_calls": 12.6}})
+    assert c.metric("groundedness").winner == "tie"  # 0.80 vs 0.80
+    assert c.metric("llm_calls").winner == "a"  # 12 vs 13 calls, fewer is better
+    line = next(x for x in cmp.findings(c) if x.startswith("Groundedness"))
+    assert "(±0.00, higher is better): no difference" in line
+
+
+def test_empty_report_leaves_citation_metrics_blank():
+    """An empty report's 0 hallucination rate must not count as a win."""
+    empty = CitationMetrics(
+        topic=TOPIC,
+        citation_validity=CitationValidityScore(score=0.0, valid=0, total=0, failing=[]),
+        groundedness=GroundednessScore(score=0.0, hallucination_rate=0.0, grounded=0, total=0, failing=[]),
+    )
+    row = cmp.metric_row(citation=empty)
+    assert row == {"citation_validity": None, "groundedness": None, "hallucination_rate": None}
+
+
+def test_run_version_tags_the_run_with_the_version():
+    from eval.versions import run_version
+
+    seen = {}
+
+    class Spy:
+        def invoke(self, state, config=None):
+            seen.update(config)
+            return state
+
+    run_version(WITHOUT_VERIFY, TOPIC, thread_id="eval-b-1", graph=Spy())
+    assert seen["metadata"]["version"] == WITHOUT_VERIFY and f"version:{WITHOUT_VERIFY}" in seen["tags"]
+    assert seen["metadata"]["thread_id"] == "eval-b-1" and seen["metadata"]["module"] == "research"
+    with pytest.raises(ValueError, match="unknown version"):
+        run_version("v1", TOPIC, graph=Spy())
 
 
 def test_command_line_writes_the_report(tmp_path, capsys):
