@@ -6,7 +6,8 @@
     result = run_analysis(compile_report(research_state))   # traced as module "analysis"
     result["section_sentiments"], result["overall_sentiment"], result["recommendations"]
 
-Why a separate graph (the brief asks to justify this):
+Why a separate graph (the brief asks to justify this; the full reasoning, with trade-offs
+and rejected alternatives, is in docs/ARCHITECTURE.md, "Module 2"):
 
 * **Different input and lifecycle.** Research works on a topic and pauses for the user
   (outline approval, section edits); analysis starts only from a *finished* report and
