@@ -19,7 +19,13 @@ Design:
 * `verification` maps a section ID to what the verify node (T014) found for each of
   its claims: per cited source, supported or not and why. Merged by ID; kept for
   the eval harness (citation validity, groundedness) and for showing the user why
-  a claim or citation was removed.
+  a claim or citation was removed. After a verify-loop rewrite (T015) the section's
+  entry holds every round: the first draft's verdicts (rejected claims included)
+  followed by the rewritten claims' verdicts (`ClaimVerification.attempt`).
+* `rewrites` maps a section ID to its verify-loop rewrite request (T015): the claims
+  verify rejected, which rewrite attempt it is, and whether the writer has handled
+  it yet. Merged by ID; a section with a request at the attempt limit is never sent
+  back again, so the loop always ends (see agents/research/rewrite.py).
 * `feedback` and `errors` are append-only logs: nodes return only new entries.
 * `version` counts report content changes (section text, claims, sources). It uses
   the `add_version` reducer: a node returns the *increment* (normally `1`), never
@@ -35,7 +41,7 @@ When `sections` is replaced vs merged:
 
 * **Planning replaces.** The planner produces a whole new outline, so it returns
   `sections=Overwrite(outline.to_sections())` (and `section_sources=Overwrite({})`,
-  `verification=Overwrite({})` so results of dropped sections go too). Otherwise sections from an older
+  `verification=Overwrite({})`, `rewrites=Overwrite({})` so results of dropped sections go too). Otherwise sections from an older
   plan would survive a replan. It runs at the start of a run (and when the user
   edits the outline before approving it), before any section has content, so
   nothing is wiped. Replanning a report that already has written sections is a
@@ -53,7 +59,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 # typing_extensions (not typing) so pydantic can build the graph's JSON schema on Python 3.11.
 from typing_extensions import TypedDict
 
-from core.models import Section, Source, slugify
+from core.models import Claim, Section, Source, slugify
 
 T = TypeVar("T")
 
@@ -132,6 +138,7 @@ class ClaimVerification(_Model):
     reason: str = Field(min_length=1, description="Why the claim got its label.")
     checks: list[CitationCheck] = Field(default_factory=list, description="One per cited source.")
     unsupported_parts: list[str] = Field(default_factory=list)
+    attempt: int = Field(default=0, ge=0, description="0 = first draft; n = the n-th verify-loop rewrite (T015).")
 
     @property
     def kept(self) -> bool:
@@ -146,6 +153,21 @@ class SectionVerification(_Model):
     """Verify's verdicts for every claim of one section, in claim order."""
 
     claims: list[ClaimVerification] = Field(default_factory=list)
+
+
+class RewriteRequest(_Model):
+    """Claims verify rejected in one section, sent back to the writer (T015).
+
+    `attempt` counts rewrite rounds for the section (1 = first rewrite). `kept` holds
+    the claims verify kept before the rewrite: if verify cannot re-check the rewritten
+    section, the gate restores them, so a failed re-check never loses verified text.
+    The writer sets `pending=False` once it has handled the request, whatever the outcome.
+    """
+
+    attempt: int = Field(ge=1)
+    rejected: list[ClaimVerification] = Field(min_length=1)
+    kept: list[Claim] = Field(default_factory=list)
+    pending: bool = True
 
 
 class Feedback(_Model):
@@ -192,6 +214,7 @@ class ResearchState(TypedDict):
     sources: Annotated[dict[str, Source], merge_by_id]
     section_sources: Annotated[dict[str, SectionSources], merge_by_id]
     verification: Annotated[dict[str, SectionVerification], merge_by_id]
+    rewrites: Annotated[dict[str, RewriteRequest], merge_by_id]
     feedback: Annotated[list[Feedback], append_items]
     version: Annotated[int, add_version]
     errors: Annotated[list[ErrorRecord], append_items]
@@ -210,6 +233,7 @@ CHECKPOINT_TYPES: tuple[tuple[str, str], ...] = (
     (__name__, "Feedback"),
     (__name__, "Outline"),
     (__name__, "OutlineSection"),
+    (__name__, "RewriteRequest"),
     (__name__, "SectionSources"),
     (__name__, "SectionVerification"),
 )
@@ -233,6 +257,7 @@ def new_research_state(topic: str) -> ResearchState:
         sources={},
         section_sources={},
         verification={},
+        rewrites={},
         feedback=[],
         version=0,
         errors=[],

@@ -215,3 +215,27 @@ def test_real_bge_small_ranks_the_relevant_chunk_first(monkeypatch):
     assert math.isclose(sum(x * x for x in query), 1.0, rel_tol=1e-3)  # normalised
     scores = [sum(q * d for q, d in zip(query, doc)) for doc in docs]
     assert scores[0] > scores[1]
+
+
+# ------------------------------------------------------------------ embeddings_id (T033)
+
+
+def test_embeddings_id_names_provider_and_model(settings, fake_model):
+    from langchain_core.embeddings import DeterministicFakeEmbedding
+
+    from kb.embeddings import embeddings_id
+
+    assert embeddings_id(get_embeddings(settings=settings)) == f"huggingface:{BGE}"
+    assert embeddings_id(get_embeddings("gemini", settings=settings)) == "gemini:gemini-embedding-001"
+    assert embeddings_id(DeterministicFakeEmbedding(size=4)) == "langchain_core.embeddings.fake.DeterministicFakeEmbedding"
+
+    class Named(Embeddings):
+        model = "tiny-v2"
+
+        def embed_documents(self, texts):
+            return []
+
+        def embed_query(self, text):
+            return []
+
+    assert embeddings_id(Named()).endswith("Named:tiny-v2")

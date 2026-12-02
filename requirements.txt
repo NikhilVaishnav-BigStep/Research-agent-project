@@ -1,4 +1,7 @@
 # Mirrors [project.dependencies] in pyproject.toml (uv.lock holds exact pins).
+# chromadb requires onnxruntime, which has no CPython 3.15 wheels yet. uv skips it on 3.15
+# ([tool.uv] override in pyproject.toml; this project never uses it); with pip, use 3.11-3.14.
+chromadb>=1.5.9
 ddgs>=9.16.1
 fastapi>=0.165.0
 httpx>=0.29.0

@@ -23,6 +23,8 @@ __pycache__/
 
 # Local data: vector stores, checkpoints, logs
 chroma_db/
+# Knowledge-base vector store (CHROMA_DIR)
+data/chroma/
 *.sqlite
 *.sqlite3
 # SQLite WAL / journal side files (the disk cache runs in WAL mode)

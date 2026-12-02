@@ -22,6 +22,7 @@ def test_new_research_state_sets_every_field():
         "sources": {},
         "section_sources": {},
         "verification": {},
+        "rewrites": {},
         "feedback": [],
         "version": 0,
         "errors": [],
