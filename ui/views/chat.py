@@ -1,9 +1,110 @@
-"""Chat page: placeholder until the report chatbot is wired in (T037)."""
+"""Chat page (T037): add a finished report to the knowledge base and ask about it, with
+the conversation kept and every answer's citations shown as section/source chips.
+
+The run is the one open on the Report page (`report_thread_id`) or followed on the
+Research page (`thread_id`); paste another ID to chat about an earlier run. This page
+reads those keys but never writes them. Per run, `session_state["chats"][thread_id]`
+keeps the API's `session_id` (so follow-ups like "and in 2024?" are understood), the
+turns shown so far, and the report version last added to the knowledge base here (to
+suggest adding it again after the report changed). Answers are the API's plain text,
+escaped; "I don't know" answers say why.
+"""
 
 import streamlit as st
 
+from api.schemas import ChatResponse
+from core.markdown import escape_markdown
+from ui import client as api
+from ui.chat_view import answer_markdown, citation_chips, not_found_note
+from ui.progress import outcome
+
 st.title("Chat")
-st.info(
-    "Ask questions about a finished report here, with answers citing its sections and sources "
-    "(T037, built on the knowledge base and chatbot T032-T036)."
-)
+
+client = api.get_client()
+
+thread_id = st.text_input(
+    "Run ID",
+    value=st.session_state.get("report_thread_id") or st.session_state.get("thread_id", ""),
+    help="Filled in from the Report or Research page. Paste an ID to chat about an earlier run.",
+).strip()
+if not thread_id:
+    st.info(
+        "Ask questions about a finished report here; answers cite its sections and sources. "
+        "Start a run on the Research page first, or paste a run ID."
+    )
+    st.stop()
+
+try:
+    run = client.get(thread_id)
+except api.ApiError as exc:
+    st.error(str(exc))
+    st.stop()
+if outcome(run) != "ready" or run.report is None:
+    st.info("Chat needs a finished report with verified sections. Follow the run on the Research page.")
+    st.stop()
+
+chats = st.session_state.setdefault("chats", {})
+chat = chats.setdefault(thread_id, {"session_id": None, "turns": [], "ingested_version": None})
+
+# --- knowledge base
+if chat["ingested_version"] is None:
+    st.info("Add the report to the knowledge base before asking (once per report version).")
+elif chat["ingested_version"] != run.version:
+    st.warning("The report has changed since it was added. Add it again so answers use the latest version.")
+ingest_label = "Add the report to the knowledge base" if chat["ingested_version"] is None else "Add the report again"
+if st.button(ingest_label, key="ingest", type="primary" if chat["ingested_version"] != run.version else "secondary"):
+    with st.spinner(
+        "Adding the report: its verified sections are chunked and embedded "
+        "(the first time also downloads the embeddings model)..."
+    ):
+        try:
+            result = client.ingest(thread_id)
+        except api.ApiError as exc:
+            st.error(str(exc))
+        else:
+            chat["ingested_version"] = run.version
+            chat["notice"] = f"Added {result.sections} sections ({result.chunks} passages) to the knowledge base."
+            st.rerun()
+if notice := chat.pop("notice", None):  # shown once, after the rerun that follows an ingest
+    st.success(notice)
+
+if chat["turns"] and st.button("New conversation", key="new_chat"):
+    chat["session_id"], chat["turns"] = None, []
+    st.rerun()
+
+# --- conversation
+sources = run.report.sources
+for turn in chat["turns"]:
+    reply = ChatResponse.model_validate(turn)
+    with st.chat_message("user"):
+        st.markdown(escape_markdown(reply.question))
+    with st.chat_message("assistant"):
+        st.markdown(answer_markdown(reply.answer))
+        if reply.status == "not_found":
+            st.caption(not_found_note(reply.reason))
+        for chip in citation_chips(reply.citations, sources):
+            st.markdown(chip)
+        if reply.standalone_question.strip() != reply.question.strip():
+            st.caption(f"Understood as: {escape_markdown(reply.standalone_question)}")
+
+question = st.chat_input("Ask about the report", max_chars=500)
+if question and question.strip():
+    with st.spinner("Searching the report and writing an answer..."):
+        try:
+            reply = client.chat(thread_id, question, chat["session_id"])
+        except api.ApiError as exc:
+            if exc.code == "NOT_INGESTED":
+                st.warning("Add the report to the knowledge base first (button above), then ask again.")
+            elif exc.code == "REINGEST_REQUIRED":
+                st.warning("The knowledge base was built with another embeddings model. Add the report again.")
+            elif exc.code == "SESSION_CONFLICT":
+                chat["session_id"] = None
+                st.warning("That conversation belonged to another report, so a new one was started. Ask again.")
+            else:
+                st.error(str(exc))
+        else:
+            chat["session_id"] = reply.session_id
+            chat["turns"].append(reply.model_dump(mode="json"))
+            if chat["ingested_version"] is None:  # it answered, so the report is in the knowledge base
+                chat["ingested_version"] = run.version
+            st.rerun()

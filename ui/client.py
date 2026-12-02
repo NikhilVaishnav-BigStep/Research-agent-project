@@ -20,11 +20,23 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from agents.research.state import OutlineSection
-from api.schemas import DecisionResponse, ErrorResponse, FeedbackResponse, RunResponse, StartResponse
+from api.schemas import (
+    ChatResponse,
+    DecisionResponse,
+    ErrorResponse,
+    FeedbackResponse,
+    IngestResponse,
+    RunResponse,
+    StartResponse,
+)
 from core.config import get_settings
 
 # Starting a run waits for the planner's LLM call, so allow well over a normal request.
 TIMEOUT = httpx.Timeout(10.0, read=180.0)
+# Ingest embeds the whole report (the first time also downloads the embeddings model);
+# a chat turn may rewrite a follow-up and then answer: two LLM calls (T037).
+INGEST_TIMEOUT = httpx.Timeout(10.0, read=900.0)
+CHAT_TIMEOUT = httpx.Timeout(10.0, read=300.0)
 # A change request waits until the affected sections are searched, read, written and
 # verified again (T020), which can take several minutes.
 FEEDBACK_TIMEOUT = httpx.Timeout(10.0, read=900.0)
@@ -108,6 +120,17 @@ class ResearchClient:
     def get(self, thread_id: str) -> RunResponse:
         """Status, outline and report of a run."""
         return self._request(RunResponse, "GET", f"/research/{_quote(thread_id)}")
+
+    def ingest(self, thread_id: str) -> IngestResponse:
+        """Put the completed run's verified report into the knowledge base (replacing an earlier version)."""
+        return self._request(IngestResponse, "POST", f"/kb/{_quote(thread_id)}/ingest", timeout=INGEST_TIMEOUT)
+
+    def chat(self, thread_id: str, question: str, session_id: str | None = None) -> ChatResponse:
+        """Ask about the run's ingested report; pass the returned `session_id` with follow-ups."""
+        body: dict[str, Any] = {"question": question}
+        if session_id:
+            body["session_id"] = session_id
+        return self._request(ChatResponse, "POST", f"/chat/{_quote(thread_id)}", json=body, timeout=CHAT_TIMEOUT)
 
     def feedback(self, thread_id: str, instruction: str, section_id: str | None = None) -> FeedbackResponse:
         """Ask for a change to a completed report; returns once the affected sections are redone.

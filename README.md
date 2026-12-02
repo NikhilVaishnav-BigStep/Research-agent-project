@@ -320,7 +320,7 @@ The UI finds the API through `API_URL` and needs no LLM or search keys itself. R
 | Research   | Enter a topic, review the planned outline and approve it, or edit it first (rename, reorder, remove or add sections and subtopics), then follow progress until the report is ready |
 | Report     | The report with clickable citations (each number opens its source) and a Markdown download; paste a run ID to open an earlier run. Once it is ready, **Request a change** ("Make section 2 more detailed", "Replace the weak sources in section 3"): only the affected sections are redone, the result is shown and the updated sections are marked "(updated)" |
 | Analysis   | Placeholder until T030                                                       |
-| Chat       | Placeholder until T037                                                       |
+| Chat       | Add a finished report to the knowledge base, then ask about it: the conversation is kept (follow-ups like "and in 2024?" work), every answer's citations are shown as chips (the report section, plus its sources as links), "I don't know" answers say why, and "New conversation" starts over |
 | Evaluation | Placeholder until T044-T046                                                  |
 
 ## End-to-end tests
