@@ -151,6 +151,16 @@ def test_not_found_in_a_clipped_report_is_unknown_not_uncovered():
     assert refusal_scores(cases).answered_unanswerable == []
 
 
+def test_a_shortened_section_also_counts_as_clipped():
+    """The answer may be in the cut-off tail of one long section."""
+    long_claim = ("Sales grew again in every region of the country this year [S1].", ["S1"])
+    one_long = make_report(section("Market", *[long_claim] * 80))  # one section, ~5k chars
+    assert len(report_text(one_long)) < MAX_REPORT_CHARS
+
+    with pytest.raises(ReportTooLongError):
+        reference_answer(FakeLLM(references=[NOT_COVERED]), "q", one_long)
+
+
 @pytest.mark.parametrize("judgement", [NOT_COVERED, covered("   ")], ids=["not-covered", "blank"])
 def test_uncovered_question_has_no_reference(judgement):
     assert reference_answer(FakeLLM(references=[judgement]), "q", REPORT) is None
@@ -450,6 +460,32 @@ def test_llm_error_is_raised_only_when_it_cost_a_score(ragas_env, monkeypatch, v
     else:
         rows = _ragas_evaluate([sample], ["faithfulness"], llm=None, embeddings=None, run_config=None)
         assert rows == [{"faithfulness": 0.9}]
+
+
+def test_embeddings_errors_are_raised_too(ragas_env, monkeypatch):
+    """Embeddings fire no LLM callbacks; their 429 must not become a silent NaN either."""
+    import ragas
+
+    from eval.chatbot_metrics import _ragas_evaluate
+
+    class Down(DeterministicFakeEmbedding):
+        def embed_documents(self, texts):
+            raise groq_429()
+
+    def fake_evaluate(dataset, *, embeddings, **kwargs):
+        try:  # RAGAS swallows the error and scores NaN
+            embeddings.embed_query("q")
+        except Exception:
+            pass
+        return FakeRagasResult([{"answer_relevancy": math.nan}])
+
+    monkeypatch.setattr(ragas, "evaluate", fake_evaluate)
+    sample = {"user_input": "q", "response": "a", "retrieved_contexts": ["c"]}
+
+    with pytest.raises(Exception, match="rate limited"):
+        _ragas_evaluate(
+            [sample], ["answer_relevancy"], llm=None, embeddings=SymmetricEmbeddings(Down(size=8)), run_config=None
+        )
 
 
 def test_real_ragas_raises_provider_errors_instead_of_nan(ragas_env):

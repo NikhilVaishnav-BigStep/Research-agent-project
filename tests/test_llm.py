@@ -118,8 +118,19 @@ def test_groq_backs_off_on_429_then_succeeds(settings, monkeypatch):
         calls.append(request)
         return answers[len(calls) - 1]
 
+    import threading
+
     sleeps = []
-    monkeypatch.setattr(time, "sleep", sleeps.append)  # the Groq SDK's backoff wait
+    this_thread = threading.get_ident()
+    real_sleep = time.sleep
+
+    def fake_sleep(seconds):  # the Groq SDK's backoff wait; other threads (left by other tests) sleep for real
+        if threading.get_ident() == this_thread:
+            sleeps.append(seconds)
+        else:
+            real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
     llm = get_llm("groq", settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
 
     assert llm.invoke("hello").content == "hi"

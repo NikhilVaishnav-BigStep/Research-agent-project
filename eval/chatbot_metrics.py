@@ -42,7 +42,8 @@ Errors. A question whose reference or answer comes back malformed (`ChatbotMetri
 `AnswerError`, or a clipped report the judge found no answer in) is marked `status="error"`, left out of every score and listed in
 `ChatbotMetrics.errors`; the other questions still count. Provider errors (rate limit,
 auth, network) propagate, from the chatbot, the judge and RAGAS alike: RAGAS would turn
-them into NaN, so its LLM errors are recorded with a callback and, if any score is
+them into NaN, so its LLM errors (a callback) and embeddings errors (`SymmetricEmbeddings`)
+are recorded and, if any score is
 missing, the first one is raised once `ragas.evaluate` returns. Scores are never silently
 based on the survivors. RAGAS itself doesn't retry (`RAGAS_MAX_RETRIES = 0`): the SDKs do.
 
@@ -54,7 +55,7 @@ because answer relevancy compares the question (`embed_query`) with generated qu
 (`embed_documents`), and bge adds its query instruction to the first only. The reference
 judge gets the report clipped to `MAX_SECTION_CHARS` per section and `MAX_REPORT_CHARS`
 in all, so one call fits free-tier limits; a question it finds no answer for in a clipped
-report is an `error` (`ReportTooLongError`), not "not in the report". RAGAS's anonymous usage tracking is switched
+report (a section shortened or left out) is an `error` (`ReportTooLongError`), not "not in the report". RAGAS's anonymous usage tracking is switched
 off (`RAGAS_DO_NOT_TRACK=true`). Judging spends LLM quota: one reference call per
 answerable question plus the RAGAS calls (several per sample).
 
@@ -205,25 +206,28 @@ def _clip_escaped(text: str, limit: int) -> str:
 
 
 def _report_text(report: Report) -> tuple[str, bool]:
-    """(text, clipped): see `report_text`. `clipped` is True when sections were left out."""
+    """(text, clipped): see `report_text`. `clipped` is True when the judge doesn't see the
+    whole report: a section was shortened to MAX_SECTION_CHARS or left out."""
     topic = f"<topic>{escape_text(one_line(report.topic))}</topic>"
     parts = [topic]
     size = len(topic)
+    clipped = False
     written = [section for section in report.sections if section.claims]
     for n, section in enumerate(written):
-        text = "\n".join(one_line(strip_citations(c.text, c.source_ids)) for c in section.claims)
-        block = (
-            f'<section title="{escape_attr(one_line(section.title))}">\n'
-            f"{_clip_escaped(escape_text(text), MAX_SECTION_CHARS)}\n</section>"
-        )
+        text = escape_text("\n".join(one_line(strip_citations(c.text, c.source_ids)) for c in section.claims))
+        shown = _clip_escaped(text, MAX_SECTION_CHARS)
+        block = f'<section title="{escape_attr(one_line(section.title))}">\n{shown}\n</section>'
         if n and size + 1 + len(block) > MAX_REPORT_CHARS:
             logger.warning(
                 "chatbot_metrics.report_clipped sections_left_out=%d max_chars=%d", len(written) - n, MAX_REPORT_CHARS
             )
             return "\n".join(parts), True
+        if shown != text:
+            clipped = True
+            logger.warning("chatbot_metrics.section_clipped max_chars=%d", MAX_SECTION_CHARS)
         parts.append(block)
         size += 1 + len(block)
-    return "\n".join(parts), False
+    return "\n".join(parts), clipped
 
 
 def report_text(report: Report) -> str:
@@ -422,29 +426,39 @@ class _LLMErrors(BaseCallbackHandler):
 class SymmetricEmbeddings(Embeddings):
     """Embeds queries exactly like documents. RAGAS answer relevancy compares the question
     (`embed_query`) with questions generated from the answer (`embed_documents`); bge adds
-    its retrieval instruction to queries only, which would skew that similarity low."""
+    its retrieval instruction to queries only, which would skew that similarity low.
+
+    Also records the provider errors of its calls in `errors`: embeddings fire no LangChain
+    callbacks, and RAGAS would turn them into NaN like LLM errors."""
 
     def __init__(self, inner: Embeddings) -> None:
         self.inner = inner
+        self.errors: list[Exception] = []
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self.inner.embed_documents(texts)
+        try:
+            return self.inner.embed_documents(texts)
+        except Exception as exc:
+            self.errors.append(exc)
+            raise
 
     def embed_query(self, text: str) -> list[float]:
-        return self.inner.embed_documents([text])[0]
+        return self.embed_documents([text])[0]
 
 
 def _ragas_evaluate(samples: list[dict[str, Any]], names: Sequence[str], *, llm, embeddings, run_config) -> list[dict]:
     """Run `ragas.evaluate` on `samples` (dicts of SingleTurnSample fields); per-sample scores.
 
-    If an LLM call failed (rate limit, auth, network...) and a score is missing, the first
-    such error is raised instead of returning NaN for it. An error that a retry recovered
+    If an LLM or embeddings call failed (rate limit, auth, network...) and a score is
+    missing, the first such error is raised instead of returning NaN for it. An error that a retry recovered
     from (when `run_config` allows RAGAS retries) costs no score and isn't raised."""
     _require_ragas()
     from ragas import EvaluationDataset, SingleTurnSample, evaluate
 
     dataset = EvaluationDataset(samples=[SingleTurnSample(**sample) for sample in samples])
     llm_errors = _LLMErrors()
+    embedding_errors = embeddings.errors if isinstance(embeddings, SymmetricEmbeddings) else []
+    seen_embedding_errors = len(embedding_errors)
     result = evaluate(
         dataset,
         metrics=_ragas_metrics(names),
@@ -456,10 +470,11 @@ def _ragas_evaluate(samples: list[dict[str, Any]], names: Sequence[str], *, llm,
         callbacks=[llm_errors],
     )
     rows = [{name: row.get(_RAGAS_KEYS[name]) for name in names} for row in result.scores]
-    if llm_errors.errors:
-        logger.warning("chatbot_metrics.ragas_llm_errors count=%d", len(llm_errors.errors))
+    errors = llm_errors.errors + embedding_errors[seen_embedding_errors:]
+    if errors:
+        logger.warning("chatbot_metrics.ragas_provider_errors count=%d", len(errors))
         if any(_score(value) is None for row in rows for value in row.values()):
-            raise llm_errors.errors[0]
+            raise errors[0]
     return rows
 
 
