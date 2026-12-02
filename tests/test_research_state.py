@@ -24,6 +24,8 @@ def test_new_research_state_sets_every_field():
         "verification": {},
         "rewrites": {},
         "feedback": [],
+        "changes": [],
+        "pending_change": None,
         "version": 0,
         "errors": [],
     }
