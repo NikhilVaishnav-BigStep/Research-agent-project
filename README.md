@@ -37,7 +37,7 @@ Copy `.env.example` to `.env` and fill in your keys. Settings are loaded by `cor
 | `LLM_TEMPERATURE`   | `0`                       | Sampling temperature (0–2)                   |
 | `LLM_MAX_RETRIES`   | `5`                       | Retries per LLM call on 429/5xx/timeouts, with exponential backoff (0–10) |
 | `GROQ_API_KEY`      | –                         | Required when using Groq                     |
-| `GROQ_MODEL`        | `llama-3.3-70b-versatile` | Groq model name                              |
+| `GROQ_MODEL`        | `openai/gpt-oss-120b`     | Groq model name (must support tool calling for structured output) |
 | `GOOGLE_API_KEY`    | –                         | Required when using Gemini                   |
 | `GEMINI_MODEL`      | `gemini-2.5-flash`        | Gemini model name                            |
 | `EMBEDDINGS_PROVIDER` | `huggingface`           | Knowledge-base embeddings: `huggingface` (local sentence-transformers) or `gemini` |
