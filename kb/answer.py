@@ -90,7 +90,8 @@ class Citation(_Model):
 
 class Context(_Model):
     """A retrieved chunk the answer was given (for evaluation: faithfulness, context
-    precision/recall). `text` is the chunk's text as retrieved (title line included)."""
+    precision/recall). `text` is the chunk's text (title line included) without the claims'
+    [S#] markers. Chat history doesn't store it (`kb.sessions`)."""
 
     chunk_id: str
     section_id: str
@@ -205,7 +206,13 @@ def answer_from_chunks(
     if not question.strip():
         raise ValueError("question must not be empty")
     contexts = [
-        Context(chunk_id=h.chunk.id, section_id=h.chunk.section_id, score=h.score, text=h.chunk.text) for h in chunks
+        Context(
+            chunk_id=h.chunk.id,
+            section_id=h.chunk.section_id,
+            score=h.score,
+            text=strip_citations(h.chunk.text, h.chunk.source_ids),
+        )
+        for h in chunks
     ]
     if not chunks:
         return _not_found(question, "no_relevant_chunks", contexts, [])

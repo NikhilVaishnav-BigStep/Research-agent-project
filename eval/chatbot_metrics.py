@@ -35,14 +35,29 @@ How a run works:
      `context_recall` (the reference is covered by the chunks): every question the bot
      should answer. Nothing retrieved scores 0 for both, without a RAGAS call.
    Each score is the mean over the questions it applies to; a sample RAGAS couldn't score
-   (NaN) is left out and counted in `RagasScores.failed`.
+   (NaN: unparseable judge output or a RAGAS timeout) is left out and counted in
+   `RagasScores.failed`.
 
-Answers are scored without their citation numbers. The chatbot and the judge use
-`core.llm.get_llm(temperature=0)` unless given (`judge_llm` can differ, so a model doesn't
-grade its own answers), and the embeddings are `kb.embeddings.get_embeddings()`. RAGAS's
-anonymous usage tracking is switched off (`RAGAS_DO_NOT_TRACK=true`). Judging spends LLM quota: one reference call per answerable question plus
-the RAGAS calls (several per sample). A malformed reference answer raises
-`ChatbotMetricsError`.
+Errors. A question whose reference or answer comes back malformed (`ChatbotMetricsError`,
+`AnswerError`) is marked `status="error"`, left out of every score and listed in
+`ChatbotMetrics.errors`; the other questions still count. Provider errors (rate limit,
+auth, network) propagate, from the chatbot, the judge and RAGAS alike: RAGAS would turn
+them into NaN, so its LLM errors are recorded with a callback and the first one is
+raised once `ragas.evaluate` returns. Scores are never silently based on the survivors.
+
+Answers are scored without their citation numbers, and contexts without the claims'
+`[S#]` markers. The chatbot and the judge use `core.llm.get_llm(temperature=0)` unless
+given (`judge_llm` can differ, so a model doesn't grade its own answers). The embeddings
+are `kb.embeddings.get_embeddings()`; RAGAS gets them through `SymmetricEmbeddings`,
+because answer relevancy compares the question (`embed_query`) with generated questions
+(`embed_documents`), and bge adds its query instruction to the first only. The reference
+judge gets the report clipped to `MAX_SECTION_CHARS` per section and `MAX_REPORT_CHARS`
+in all, so one call fits free-tier limits. RAGAS's anonymous usage tracking is switched
+off (`RAGAS_DO_NOT_TRACK=true`). Judging spends LLM quota: one reference call per
+answerable question plus the RAGAS calls (several per sample).
+
+RAGAS is an optional dependency (`uv sync --group eval`); it is imported only when the
+RAGAS scores are computed.
 """
 
 import logging
@@ -53,6 +68,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
 from typing import Any, Literal
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.embeddings import Embeddings
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -63,22 +79,30 @@ from agents.research.prompting import escape_attr, escape_text, one_line
 from core.citations import strip_citations
 from core.config import PROJECT_ROOT
 from core.models import Report
-from kb.answer import Answer, answer_question
+from kb.answer import Answer, AnswerError, answer_question
 
 logger = logging.getLogger(__name__)
 
 PROMPT_PATH = PROJECT_ROOT / "prompts" / "reference_answer.md"
+# The reference judge's input: each section's text is clipped, and sections stop once
+# the report reaches the total (about 5k tokens), so one call fits free-tier limits.
+MAX_SECTION_CHARS = 3000
+MAX_REPORT_CHARS = 20000
 # Free-tier friendly defaults for RAGAS's own concurrency and retries.
 RAGAS_MAX_WORKERS = 2
 RAGAS_TIMEOUT_SECONDS = 180
 RAGAS_MAX_RETRIES = 3
-_NUMBER_MARKER = re.compile(r"\s*\[\d+(?:\s*,\s*\d+)*\]")
+_NUMBER_MARKER = re.compile(r"\s*\[(\d+(?:\s*,\s*\d+)*)\]")
 
 CaseKind = Literal["answerable", "unanswerable"]
 
 
 class ChatbotMetricsError(Exception):
     """The judge LLM did not return a usable reference answer."""
+
+
+class RagasNotInstalledError(ImportError):
+    """RAGAS is an optional dependency: `uv sync --group eval`."""
 
 
 class ReferenceJudgement(BaseModel):
@@ -99,17 +123,22 @@ class CaseResult(_Model):
     kind: CaseKind
     in_report: bool = Field(description="The judge found the answer in the report (always False if unanswerable).")
     reference: str | None = None
-    status: Literal["answered", "not_found"]
+    status: Literal["answered", "not_found", "error"]
     answer: str
     contexts: list[str] = Field(default_factory=list)
+    error: str | None = Field(default=None, description="Why the question couldn't be evaluated (status error).")
     faithfulness: float | None = None
     answer_relevancy: float | None = None
     context_precision: float | None = None
     context_recall: float | None = None
 
     @property
+    def evaluated(self) -> bool:
+        return self.status != "error"
+
+    @property
     def should_answer(self) -> bool:
-        return self.kind == "answerable" and self.in_report
+        return self.evaluated and self.kind == "answerable" and self.in_report
 
     @property
     def refused(self) -> bool:
@@ -136,13 +165,16 @@ class RagasScores(_Model):
     context_precision: float | None
     context_recall: float | None
     scored: dict[str, int] = Field(default_factory=dict)
-    failed: dict[str, int] = Field(default_factory=dict, description="Samples RAGAS returned NaN for.")
+    failed: dict[str, int] = Field(
+        default_factory=dict, description="Samples RAGAS returned NaN for (unparseable judge output, timeout)."
+    )
 
 
 class ChatbotMetrics(_Model):
     cases: list[CaseResult]
     refusals: RefusalScores
     ragas: RagasScores
+    errors: list[str] = Field(default_factory=list, description="Questions left out: malformed reference or answer.")
 
 
 # --- reference answers -----------------------------------------------------------------
@@ -153,16 +185,31 @@ def load_system_prompt() -> str:
     return PROMPT_PATH.read_text(encoding="utf-8").strip()
 
 
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
 def report_text(report: Report) -> str:
-    """The report as tagged plain text (markers removed, escaped) for the reference judge."""
-    sections = "\n".join(
-        f'<section title="{escape_attr(one_line(section.title))}">\n'
-        + "\n".join(escape_text(one_line(strip_citations(c.text, c.source_ids))) for c in section.claims)
-        + "\n</section>"
-        for section in report.sections
-        if section.claims
-    )
-    return f"<topic>{escape_text(one_line(report.topic))}</topic>\n{sections}"
+    """The report as tagged plain text (markers removed, escaped) for the reference judge:
+    each section clipped to MAX_SECTION_CHARS, and no more sections once the text would
+    pass MAX_REPORT_CHARS (logged, as the judge may then miss an answer)."""
+    parts: list[str] = []
+    size = 0
+    written = [section for section in report.sections if section.claims]
+    for n, section in enumerate(written):
+        text = "\n".join(one_line(strip_citations(c.text, c.source_ids)) for c in section.claims)
+        block = (
+            f'<section title="{escape_attr(one_line(section.title))}">\n'
+            f"{escape_text(_clip(text, MAX_SECTION_CHARS))}\n</section>"
+        )
+        if parts and size + len(block) > MAX_REPORT_CHARS:
+            logger.warning(
+                "chatbot_metrics.report_clipped sections_left_out=%d max_chars=%d", len(written) - n, MAX_REPORT_CHARS
+            )
+            break
+        parts.append(block)
+        size += len(block)
+    return f"<topic>{escape_text(one_line(report.topic))}</topic>\n" + "\n".join(parts)
 
 
 def build_reference_prompt(question: str, report: Report) -> str:
@@ -191,8 +238,28 @@ def reference_answer(llm: BaseChatModel, question: str, report: Report) -> str |
 
 
 def _plain(answer: Answer) -> str:
-    """Answer text without citation numbers (RAGAS judges the statements)."""
-    return _NUMBER_MARKER.sub("", answer.text).strip()
+    """Answer text without its citation numbers (RAGAS judges the statements). Only
+    markers whose numbers are all the answer's citations go: "[2024]" stays."""
+    numbers = {c.number for c in answer.citations}
+
+    def drop(match: re.Match[str]) -> str:
+        cited = {int(n) for n in match.group(1).split(",")}
+        return "" if cited <= numbers else match.group(0)
+
+    return _NUMBER_MARKER.sub(drop, answer.text).strip()
+
+
+def _error_case(question: str, kind: CaseKind, reference: str | None, error: Exception) -> CaseResult:
+    logger.warning("chatbot_metrics.question_failed kind=%s error=%s", kind, type(error).__name__)
+    return CaseResult(
+        question=question,
+        kind=kind,
+        in_report=reference is not None,
+        reference=reference,
+        status="error",
+        answer="",
+        error=f"{type(error).__name__}: {error}",
+    )
 
 
 def run_cases(
@@ -206,13 +273,22 @@ def run_cases(
     **answer_kwargs: Any,
 ) -> list[CaseResult]:
     """Ask the chatbot (`llm`) every test question and record the judge's reference and
-    the chatbot's answer. `judge_llm` (default: `llm`) writes the references."""
+    the chatbot's answer. `judge_llm` (default: `llm`) writes the references.
+
+    A malformed reference or answer marks that question `status="error"` and the run goes
+    on; provider errors propagate."""
     judge = judge_llm or llm
     cases: list[CaseResult] = []
     for kind in ("answerable", "unanswerable"):
         for question in chat_qa.get(kind, []):
-            reference = reference_answer(judge, question, report) if kind == "answerable" else None
-            answer = answer_fn(report_id, question, llm=llm, **answer_kwargs)
+            reference = None
+            try:
+                if kind == "answerable":
+                    reference = reference_answer(judge, question, report)
+                answer = answer_fn(report_id, question, llm=llm, **answer_kwargs)
+            except (ChatbotMetricsError, AnswerError) as exc:
+                cases.append(_error_case(question, kind, reference, exc))
+                continue
             cases.append(
                 CaseResult(
                     question=question,
@@ -235,7 +311,8 @@ def _rate(part: int, whole: int) -> float | None:
 
 
 def refusal_scores(cases: Iterable[CaseResult]) -> RefusalScores:
-    cases = list(cases)
+    """Rates over the evaluated questions (`status="error"` ones are left out)."""
+    cases = [c for c in cases if c.evaluated]
     refuse = [c for c in cases if not c.should_answer]
     answer = [c for c in cases if c.should_answer]
     answered_wrongly = [c.question for c in refuse if not c.refused]
@@ -263,9 +340,17 @@ def _no_ragas_tracking() -> None:
     os.environ.setdefault("RAGAS_DO_NOT_TRACK", "true")
 
 
-def _ragas_metrics(names: Sequence[str]) -> list[Any]:
+def _require_ragas() -> None:
     _no_ragas_tracking()
-    from ragas.metrics import (  # lazy: RAGAS is heavy and only needed here
+    try:
+        import ragas  # noqa: F401  (lazy: RAGAS is heavy, optional and only needed here)
+    except ImportError as exc:
+        raise RagasNotInstalledError("RAGAS is not installed: run `uv sync --group eval`") from exc
+
+
+def _ragas_metrics(names: Sequence[str]) -> list[Any]:
+    _require_ragas()
+    from ragas.metrics import (
         Faithfulness,
         LLMContextPrecisionWithReference,
         LLMContextRecall,
@@ -290,12 +375,42 @@ _RAGAS_KEYS = {
 }
 
 
+class _LLMErrors(BaseCallbackHandler):
+    """Records the errors of the LLM calls RAGAS makes (it turns them into NaN)."""
+
+    def __init__(self) -> None:
+        self.errors: list[Exception] = []
+
+    def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
+        if isinstance(error, Exception):  # not a cancellation (RAGAS's own timeout)
+            self.errors.append(error)
+
+
+class SymmetricEmbeddings(Embeddings):
+    """Embeds queries exactly like documents. RAGAS answer relevancy compares the question
+    (`embed_query`) with questions generated from the answer (`embed_documents`); bge adds
+    its retrieval instruction to queries only, which would skew that similarity low."""
+
+    def __init__(self, inner: Embeddings) -> None:
+        self.inner = inner
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return self.inner.embed_documents(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.inner.embed_documents([text])[0]
+
+
 def _ragas_evaluate(samples: list[dict[str, Any]], names: Sequence[str], *, llm, embeddings, run_config) -> list[dict]:
-    """Run `ragas.evaluate` on `samples` (dicts of SingleTurnSample fields); per-sample scores."""
-    _no_ragas_tracking()
+    """Run `ragas.evaluate` on `samples` (dicts of SingleTurnSample fields); per-sample scores.
+
+    Raises the first LLM error RAGAS hit (rate limit, auth, network...) instead of
+    returning NaN for it."""
+    _require_ragas()
     from ragas import EvaluationDataset, SingleTurnSample, evaluate
 
     dataset = EvaluationDataset(samples=[SingleTurnSample(**sample) for sample in samples])
+    llm_errors = _LLMErrors()
     result = evaluate(
         dataset,
         metrics=_ragas_metrics(names),
@@ -303,8 +418,12 @@ def _ragas_evaluate(samples: list[dict[str, Any]], names: Sequence[str], *, llm,
         embeddings=embeddings,
         run_config=run_config,
         show_progress=False,
-        raise_exceptions=False,
+        raise_exceptions=False,  # an unparseable answer is one NaN, not a failed run
+        callbacks=[llm_errors],
     )
+    if llm_errors.errors:
+        logger.warning("chatbot_metrics.ragas_llm_errors count=%d", len(llm_errors.errors))
+        raise llm_errors.errors[0]
     return [{name: row.get(_RAGAS_KEYS[name]) for name in names} for row in result.scores]
 
 
@@ -325,8 +444,9 @@ def score_with_ragas(
     run_config: Any = None,
 ) -> list[CaseResult]:
     """`cases` with their RAGAS scores filled in (see the module docstring)."""
+    embeddings = SymmetricEmbeddings(embeddings) if embeddings is not None else None
     if run_config is None:
-        _no_ragas_tracking()
+        _require_ragas()
         from ragas.run_config import RunConfig
 
         run_config = RunConfig(
@@ -413,8 +533,9 @@ def chatbot_metrics(
         **answer_kwargs: `k`, `min_score`, `client`, `settings`... for `answer_question`.
 
     Raises:
-        ChatbotMetricsError: malformed reference answer.
         ReportNotIngestedError / EmbeddingsMismatchError: from retrieval.
+        Provider errors (rate limit, auth, network): from the chatbot, the judge or RAGAS.
+        RagasNotInstalledError: `uv sync --group eval` wasn't run.
     """
     if llm is None:
         from core.llm import get_llm
@@ -429,11 +550,17 @@ def chatbot_metrics(
     judge = judge_llm or llm
     cases = run_cases(report_id, report, chat_qa, llm=llm, judge_llm=judge, **answer_kwargs)
     cases = score_with_ragas(cases, llm=judge, embeddings=embeddings, evaluate_fn=evaluate_fn, run_config=run_config)
-    metrics = ChatbotMetrics(cases=cases, refusals=refusal_scores(cases), ragas=ragas_scores(cases))
+    metrics = ChatbotMetrics(
+        cases=cases,
+        refusals=refusal_scores(cases),
+        ragas=ragas_scores(cases),
+        errors=[c.question for c in cases if not c.evaluated],
+    )
     logger.info(
-        "chatbot_metrics report_id=%s questions=%d correct_refusal=%s false_refusal=%s",
+        "chatbot_metrics report_id=%s questions=%d errors=%d correct_refusal=%s false_refusal=%s",
         report_id,
         len(cases),
+        len(metrics.errors),
         metrics.refusals.correct_refusal_rate,
         metrics.refusals.false_refusal_rate,
     )
@@ -444,8 +571,10 @@ __all__ = [
     "CaseResult",
     "ChatbotMetrics",
     "ChatbotMetricsError",
+    "RagasNotInstalledError",
     "RagasScores",
     "RefusalScores",
+    "SymmetricEmbeddings",
     "chatbot_metrics",
     "ragas_scores",
     "reference_answer",

@@ -4573,7 +4573,6 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
-    { name = "ragas" },
     { name = "sentence-transformers" },
     { name = "streamlit" },
     { name = "tavily-python" },
@@ -4587,6 +4586,9 @@ dependencies = [
 dev = [
     { name = "pytest" },
     { name = "pytest-playwright" },
+]
+eval = [
+    { name = "ragas" },
 ]
 
 [package.metadata]
@@ -4604,7 +4606,6 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
-    { name = "ragas", specifier = ">=0.4.4" },
     { name = "sentence-transformers", specifier = ">=6.3.0" },
     { name = "streamlit", specifier = ">=1.67.0" },
     { name = "tavily-python", specifier = ">=0.8.5" },
@@ -4619,6 +4620,7 @@ dev = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-playwright", specifier = ">=0.10.0" },
 ]
+eval = [{ name = "ragas", specifier = ">=0.4.4" }]
 
 [[package]]
 name = "rich"

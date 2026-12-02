@@ -53,6 +53,11 @@ class SessionConflictError(ValueError):
         self.report_id = report_id
 
 
+# The retrieved chunks' text is for evaluation only; it would add ~1 KB per chunk to every
+# stored turn, so it is not saved (contexts load back with empty text).
+_NOT_STORED = {"contexts": {"__all__": {"text"}}}
+
+
 class ChatTurn(BaseModel):
     """One question and its answer. `standalone_question` is what was actually answered."""
 
@@ -145,7 +150,7 @@ class ChatSessions:
                     n,
                     turn.question,
                     turn.standalone_question,
-                    turn.answer.model_dump_json(),
+                    turn.answer.model_dump_json(exclude=_NOT_STORED),
                     turn.created_at.timestamp(),
                 ),
             )

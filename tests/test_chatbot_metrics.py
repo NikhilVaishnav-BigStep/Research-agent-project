@@ -7,6 +7,7 @@ model and fake embeddings (no network) to check the RAGAS plumbing.
 
 import math
 
+import httpx
 import pytest
 from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.exceptions import OutputParserException
@@ -14,21 +15,26 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.runnables import RunnableLambda
 
 from eval.chatbot_metrics import (
+    MAX_REPORT_CHARS,
+    MAX_SECTION_CHARS,
     CaseResult,
     ChatbotMetricsError,
+    RagasNotInstalledError,
     ReferenceJudgement,
+    SymmetricEmbeddings,
     build_reference_prompt,
     chatbot_metrics,
     load_system_prompt,
     ragas_scores,
     reference_answer,
     refusal_scores,
+    report_text,
     run_cases,
     score_with_ragas,
 )
-from kb.answer import NOT_FOUND, Answer, AnswerDraft, Context
+from kb.answer import NOT_FOUND, Answer, AnswerDraft, AnswerError, Citation, Context
 from tests.test_answer import kb  # noqa: F401  (Chroma with MARKET, POLICY, OUTLOOK as "run-1")
-from tests.test_store import MARKET, OUTLOOK, POLICY, make_report
+from tests.test_store import MARKET, OUTLOOK, POLICY, make_report, section
 
 REPORT = make_report(MARKET, POLICY, OUTLOOK)
 
@@ -63,6 +69,20 @@ def covered(text):
 NOT_COVERED = ReferenceJudgement(covered=False, answer="")
 
 
+def cites(*numbers):
+    return [
+        Citation(number=n, chunk_id="market#0", section_id="market", section_title="Market", source_ids=["S1"], source_urls=[])
+        for n in numbers
+    ]
+
+
+def groq_429():
+    from groq import RateLimitError
+
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    return RateLimitError("rate limited", response=httpx.Response(429, request=request), body=None)
+
+
 def case(kind="answerable", in_report=True, status="answered", contexts=("ctx",), **scores):
     return CaseResult(
         question=f"{kind} {in_report} {status}",
@@ -86,6 +106,19 @@ def test_reference_answer_from_the_whole_report():
     prompt = llm.prompts[0][1]
     assert '<section title="Market">' in prompt and "EV sales grew 40% in 2025." in prompt
     assert "[S1]" not in prompt  # citation markers removed
+
+
+def test_reference_judge_input_is_clipped(caplog):
+    long_claim = ("Sales grew again in every region of the country this year [S1].", ["S1"])
+    big = [section(f"Part {n}", *[long_claim] * 80) for n in range(12)]  # ~5k chars per section
+
+    text = report_text(make_report(*big))
+
+    assert len(text) <= MAX_REPORT_CHARS + 200  # plus the topic line
+    first = text.split("</section>")[0]
+    assert len(first) < MAX_SECTION_CHARS + 100 and first.endswith("...\n")
+    assert '<section title="Part 0">' in text and '<section title="Part 11">' not in text
+    assert "chatbot_metrics.report_clipped" in caplog.text
 
 
 @pytest.mark.parametrize("judgement", [NOT_COVERED, covered("   ")], ids=["not-covered", "blank"])
@@ -114,7 +147,8 @@ def test_run_cases_records_reference_answer_and_contexts():
         "Which makers lead?": Answer(
             question="Which makers lead?",
             status="answered",
-            text="Ather and Ola lead [1].",
+            text="Ather and Ola lead since [2024] [1].",
+            citations=cites(1),
             contexts=[Context(chunk_id="market#0", section_id="market", score=0.8, text="Market\n\nAther and Ola.")],
         ),
         "Biryani recipe?": Answer(question="Biryani recipe?", status="not_found", text=NOT_FOUND),
@@ -134,7 +168,7 @@ def test_run_cases_records_reference_answer_and_contexts():
         "answerable",
         True,
         "Ather and Ola.",
-        "Ather and Ola lead.",  # citation numbers removed for RAGAS
+        "Ather and Ola lead since [2024].",  # citation numbers removed for RAGAS, other brackets kept
     )
     assert first.contexts == ["Market\n\nAther and Ola."]
     assert (second.kind, second.in_report, second.refused, second.reference) == ("unanswerable", False, True, None)
@@ -152,6 +186,41 @@ def test_judge_llm_writes_the_references():
         answer_fn=lambda report_id, q, **kw: Answer(question=q, status="not_found", text=NOT_FOUND),
     )
     assert judge.prompts and not chatbot.prompts
+
+
+def test_malformed_reference_or_answer_fails_only_that_question():
+    def answer_fn(report_id, question, **kw):
+        if question == "bad answer":
+            raise AnswerError("malformed")
+        return Answer(question=question, status="not_found", text=NOT_FOUND)
+
+    llm = FakeLLM(references=[None, covered("x")])  # "bad reference" gets prose
+
+    cases = run_cases(
+        "run-1",
+        REPORT,
+        {"answerable": ["bad reference", "bad answer"], "unanswerable": ["fine"]},
+        llm=llm,
+        answer_fn=answer_fn,
+    )
+
+    assert [(c.question, c.status) for c in cases] == [
+        ("bad reference", "error"),
+        ("bad answer", "error"),
+        ("fine", "not_found"),
+    ]
+    assert cases[0].error.startswith("ChatbotMetricsError") and cases[1].reference == "x"
+    scores = refusal_scores(cases)
+    assert (scores.should_refuse, scores.should_answer, scores.correct_refusal_rate) == (1, 0, 1.0)
+    assert ragas_scores(cases).scored["context_recall"] == 0
+
+
+def test_provider_error_from_the_chatbot_propagates():
+    def answer_fn(report_id, question, **kw):
+        raise groq_429()
+
+    with pytest.raises(Exception, match="rate limited"):
+        run_cases("run-1", REPORT, {"unanswerable": ["q"]}, llm=FakeLLM(), answer_fn=answer_fn)
 
 
 # ------------------------------------------------------------------ "I don't know" accuracy
@@ -190,9 +259,11 @@ class FakeEvaluate:
     def __init__(self, value=0.8):
         self.calls: list[tuple[tuple, list[dict]]] = []
         self.value = value
+        self.embeddings = None
 
     def __call__(self, samples, names, *, llm, embeddings, run_config):
         self.calls.append((tuple(names), samples))
+        self.embeddings = embeddings
         return [{name: self.value for name in names} for _ in samples]
 
 
@@ -242,11 +313,50 @@ def test_means_cover_only_scored_questions():
     assert scores.context_recall == pytest.approx(1 / 3)
 
 
-def test_real_ragas_evaluate_runs_offline(monkeypatch):
-    """The real RAGAS plumbing: unparseable judge output gives NaN per sample, not a crash."""
+class AsymmetricEmbeddings(DeterministicFakeEmbedding):
+    """Like bge: queries get an instruction prefix, documents don't."""
+
+    def embed_query(self, text):
+        return super().embed_query("instruction: " + text)
+
+
+def test_ragas_gets_symmetric_embeddings():
+    evaluate = FakeEvaluate()
+    inner = AsymmetricEmbeddings(size=8)
+
+    score_with_ragas([case()], llm=None, embeddings=inner, evaluate_fn=evaluate, run_config=object())
+
+    used = evaluate.embeddings
+    assert isinstance(used, SymmetricEmbeddings) and used.inner is inner
+    assert used.embed_query("q") == used.embed_documents(["q"])[0] != inner.embed_query("q")
+
+
+@pytest.fixture
+def tracking_env(monkeypatch):
+    """RAGAS_DO_NOT_TRACK unset for the test and restored after it (the module sets it)."""
+    monkeypatch.setenv("RAGAS_DO_NOT_TRACK", "placeholder")  # recorded, so restored afterwards
+    monkeypatch.delenv("RAGAS_DO_NOT_TRACK")
+
+
+@pytest.fixture
+def ragas_env(tracking_env):
+    pytest.importorskip("ragas", reason="optional: uv sync --group eval")
+
+
+def test_missing_ragas_has_a_clear_error(tracking_env, monkeypatch):
+    monkeypatch.setitem(__import__("sys").modules, "ragas", None)  # import ragas -> ImportError
+    with pytest.raises(RagasNotInstalledError, match="uv sync --group eval"):
+        score_with_ragas([case()], llm=None, embeddings=None)
+
+
+def ragas_run_config():
     from ragas.run_config import RunConfig
 
-    monkeypatch.delenv("RAGAS_DO_NOT_TRACK", raising=False)
+    return RunConfig(max_workers=1, max_retries=0, max_wait=0, timeout=10)
+
+
+def test_real_ragas_evaluate_runs_offline(ragas_env, monkeypatch):
+    """The real RAGAS plumbing: unparseable judge output gives NaN per sample, not a crash."""
     sent = []
     monkeypatch.setattr("requests.post", lambda *a, **k: sent.append(a))  # analytics must stay off
     judge = FakeListChatModel(responses=["not json"])
@@ -254,7 +364,7 @@ def test_real_ragas_evaluate_runs_offline(monkeypatch):
         [case(), case(status="not_found")],
         llm=judge,
         embeddings=DeterministicFakeEmbedding(size=8),
-        run_config=RunConfig(max_workers=1, max_retries=0, max_wait=0, timeout=10),
+        run_config=ragas_run_config(),
     )
 
     scores = ragas_scores(cases)
@@ -264,6 +374,25 @@ def test_real_ragas_evaluate_runs_offline(monkeypatch):
     import os
 
     assert os.environ["RAGAS_DO_NOT_TRACK"] == "true"
+
+
+def test_real_ragas_raises_provider_errors_instead_of_nan(ragas_env):
+    class RateLimited(FakeListChatModel):
+        def _generate(self, *args, **kwargs):
+            raise groq_429()
+
+        async def _agenerate(self, *args, **kwargs):
+            raise groq_429()
+
+    from groq import RateLimitError
+
+    with pytest.raises(RateLimitError):
+        score_with_ragas(
+            [case()],
+            llm=RateLimited(responses=["x"]),
+            embeddings=DeterministicFakeEmbedding(size=8),
+            run_config=ragas_run_config(),
+        )
 
 
 # ------------------------------------------------------------------ end to end
@@ -291,3 +420,5 @@ def test_chatbot_metrics_end_to_end(kb):  # noqa: F811
     assert m.refusals.not_in_report == 1
     assert m.ragas.faithfulness == pytest.approx(0.9) and m.ragas.context_recall == pytest.approx(0.9)
     assert m.cases[0].contexts and "EV sales grew 40%" in m.cases[0].contexts[0]
+    assert not any("[S" in text for c in m.cases for text in c.contexts)  # markers stripped
+    assert m.errors == []

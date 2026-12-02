@@ -32,6 +32,20 @@ def test_turns_are_kept_in_order(sessions):
     assert history[0].answer.text == "An answer [1]."
 
 
+def test_context_text_is_not_stored(sessions):
+    from kb.answer import Context
+
+    context = Context(chunk_id="market#0", section_id="market", score=0.8, text="Market\n\n" + "x" * 1000)
+    answer = Answer(question="q", status="answered", text="An answer [1].", contexts=[context])
+    sessions.append("s1", "run-1", ChatTurn(question="q", standalone_question="q", answer=answer))
+
+    stored = sessions.history("s1")[0].answer.contexts
+
+    assert [(c.chunk_id, c.score, c.text) for c in stored] == [("market#0", 0.8, "")]
+    raw = sessions._conn.execute("SELECT answer FROM turns").fetchone()[0]
+    assert "xxxx" not in raw
+
+
 def test_history_limit_keeps_the_last_turns(sessions):
     for n in range(1, 6):
         sessions.append("s1", "run-1", turn(f"q{n}"))
