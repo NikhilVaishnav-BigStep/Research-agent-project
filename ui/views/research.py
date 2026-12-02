@@ -1,4 +1,4 @@
-"""Research page: topic -> outline approval -> live progress until the report is ready."""
+"""Research page: topic -> outline approval (or editing, T021) -> live progress until the report is ready."""
 
 import time
 
@@ -6,6 +6,7 @@ import streamlit as st
 
 from core.markdown import escape_markdown
 from ui import client as api
+from ui.editing import EditRow, edit_rows, edited_sections
 from ui.progress import outcome, progress, sections_done
 
 POLL_SECONDS = 2  # how often a running run is re-checked
@@ -76,6 +77,40 @@ if state == "awaiting_approval":
             st.error(str(exc))
         else:
             st.rerun()
+
+    # Edit before approval (T021): rename, reorder, remove or add sections.
+    with st.expander("Edit the outline before approving"):
+        st.caption(
+            "Change titles, descriptions or subtopics (separate subtopics with ;), reorder with "
+            "Position, tick Remove to drop a section, or fill in a blank row to add one. "
+            "The run then continues with your outline."
+        )
+        rows = edit_rows(run.outline) if run.outline else []
+        edited: list[EditRow] = []
+        with st.form(f"outline_edit_{thread_id}"):
+            for i, row in enumerate(rows):
+                key = f"edit_{thread_id}_{i}"
+                st.markdown(f"**Section {row.position}**" if row.id else "**New section** (optional)")
+                left, right = st.columns([4, 1])
+                title = left.text_input("Title", value=row.title, key=f"{key}_title")
+                position = right.number_input("Position", min_value=1, value=row.position, step=1, key=f"{key}_pos")
+                description = st.text_input("Description", value=row.description, key=f"{key}_desc")
+                subtopics = st.text_input("Subtopics (separate with ;)", value=row.subtopics, key=f"{key}_subs")
+                remove = st.checkbox("Remove this section", key=f"{key}_remove") if row.id else False
+                edited.append(EditRow(title, description, subtopics, int(position), remove, row.id))
+            save = st.form_submit_button("Continue with the edited outline", type="primary")
+        if save:
+            try:
+                sections = edited_sections(edited)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                try:
+                    client.edit_outline(thread_id, sections)
+                except api.ApiError as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
 elif state == "running":
     time.sleep(POLL_SECONDS)
     st.rerun()

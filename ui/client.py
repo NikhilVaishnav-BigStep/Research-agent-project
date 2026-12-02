@@ -12,17 +12,22 @@ error or an unreachable API, is raised as `ApiError` with a message that can be 
 to the user as is.
 """
 
+from collections.abc import Sequence
 from typing import Any, TypeVar
 from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from api.schemas import DecisionResponse, ErrorResponse, RunResponse, StartResponse
+from agents.research.state import OutlineSection
+from api.schemas import DecisionResponse, ErrorResponse, FeedbackResponse, RunResponse, StartResponse
 from core.config import get_settings
 
 # Starting a run waits for the planner's LLM call, so allow well over a normal request.
 TIMEOUT = httpx.Timeout(10.0, read=180.0)
+# A change request waits until the affected sections are searched, read, written and
+# verified again (T020), which can take several minutes.
+FEEDBACK_TIMEOUT = httpx.Timeout(10.0, read=900.0)
 UNEXPECTED_RESPONSE = "The API sent a response the UI does not understand. Is API_URL pointing at the ResearchPilot API?"
 
 M = TypeVar("M", bound=BaseModel)
@@ -57,13 +62,15 @@ class ResearchClient:
         self.base_url = (base_url or get_settings().api_url).rstrip("/")
         self._http = http
 
-    def _request(self, model: type[M], method: str, path: str, **kwargs: Any) -> M:
+    def _request(
+        self, model: type[M], method: str, path: str, *, timeout: httpx.Timeout = TIMEOUT, **kwargs: Any
+    ) -> M:
         """Send the request and parse a success body into `model`; every failure is an ApiError."""
         try:
             if self._http is not None:
                 response = self._http.request(method, path, **kwargs)
             else:
-                with httpx.Client(base_url=self.base_url, timeout=TIMEOUT) as http:
+                with httpx.Client(base_url=self.base_url, timeout=timeout) as http:
                     response = http.request(method, path, **kwargs)
         except httpx.TimeoutException as exc:
             # The API may still be working (e.g. a slow planner): the run can exist.
@@ -92,9 +99,26 @@ class ResearchClient:
         path = f"/research/{_quote(thread_id)}/outline"
         return self._request(DecisionResponse, "POST", path, json={"decision": "approve"})
 
+    def edit_outline(self, thread_id: str, sections: Sequence[OutlineSection]) -> DecisionResponse:
+        """Continue the run with an edited outline (sections added, removed, renamed or reordered)."""
+        path = f"/research/{_quote(thread_id)}/outline"
+        body = {"decision": "edit", "sections": [s.model_dump(mode="json") for s in sections]}
+        return self._request(DecisionResponse, "POST", path, json=body)
+
     def get(self, thread_id: str) -> RunResponse:
         """Status, outline and report of a run."""
         return self._request(RunResponse, "GET", f"/research/{_quote(thread_id)}")
+
+    def feedback(self, thread_id: str, instruction: str, section_id: str | None = None) -> FeedbackResponse:
+        """Ask for a change to a completed report; returns once the affected sections are redone.
+
+        Without `section_id`, the API finds the target section from the instruction.
+        """
+        body: dict[str, Any] = {"instruction": instruction}
+        if section_id:
+            body["section_id"] = section_id
+        path = f"/research/{_quote(thread_id)}/feedback"
+        return self._request(FeedbackResponse, "POST", path, json=body, timeout=FEEDBACK_TIMEOUT)
 
 
 def get_client() -> ResearchClient:
