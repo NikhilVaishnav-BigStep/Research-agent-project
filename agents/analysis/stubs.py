@@ -1,8 +1,8 @@
 """Placeholder nodes so the analysis graph runs end to end before the real ones exist.
 
-Replaced in the default graph by their tickets: sentiment (T027, done),
-recommendations (T028). They make no LLM or network calls, so tests pass them as node
-overrides to run the graph offline.
+Replaced in the default graph by their tickets: sentiment (T027) and recommendations
+(T029). They make no LLM or network calls, so tests pass them as node overrides to run
+the graph offline.
 """
 
 from typing import Any

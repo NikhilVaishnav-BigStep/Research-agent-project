@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from agents.analysis import graph as graph_module
 from agents.analysis import stubs
 from agents.analysis.graph import DEFAULT_NODES, NODE_ORDER, build_analysis_graph, run_analysis
+from agents.analysis.recommendations import recommendations as real_recommendations
 from agents.analysis.sentiment import sentiment as real_sentiment
 from agents.analysis.state import (
     OverallSentiment,
@@ -155,7 +156,7 @@ def test_section_sentiments_merge_by_id():
 
 
 def test_default_nodes():
-    assert DEFAULT_NODES == {"sentiment": real_sentiment, "recommendations": stubs.recommendations}
+    assert DEFAULT_NODES == {"sentiment": real_sentiment, "recommendations": real_recommendations}
 
 
 # ----------------------------------------------------------------- tracing & checkpoint
