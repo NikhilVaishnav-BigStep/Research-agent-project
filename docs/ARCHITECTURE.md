@@ -489,6 +489,8 @@ applies them to every topic in one command is T044.
 | Coverage | Report quality | `eval/report_metrics.py` (T041) | LLM judge: which expected aspects the report covers. |
 | Source diversity | Report quality | `eval/report_metrics.py` (T041) | Normalized entropy of cited domains; flags a report where one domain supplies over 40% of sources. |
 | Structure & readability | Report quality | `eval/report_metrics.py` (T041) | LLM judge with a 1-5 rubric for clarity, organization and flow. |
+| Faithfulness, answer relevancy, context precision and recall | Chatbot | `eval/chatbot_metrics.py` (T042) | RAGAS over the chatbot's answers to the test set's questions, against reference answers an LLM judge writes from the whole report. Answer metrics only where the bot answered; context metrics on every question the report covers. |
+| Correct- and false-refusal rates | Chatbot | `eval/chatbot_metrics.py` (T042) | "I don't know" accuracy: declined / should decline, and declined / should answer. An "answerable" question the report doesn't cover counts as should decline. |
 | Latency, tokens, cost, tool and search calls | System | `eval/system_metrics.py` (T043) | Read per run from LangSmith by its `thread_id` metadata, saved to `eval/results/system_metrics.csv`. |
 
 * **Runs are tagged.** With `LANGSMITH_TRACING` on, `core/tracing.py` tags top-level
@@ -508,9 +510,8 @@ applies them to every topic in one command is T044.
   and which version is better), Mermaid charts, a per-topic table and a findings
   summary (`uv run python -m eval.compare A.csv B.csv`). `metric_row` fixes the
   results columns, so the runner and the comparison agree on names.
-* **Still to come:** chatbot quality metrics (T042), and the eval runner that runs every
-  topic and metric of a version in one command (T044), which produces the two results
-  files.
+* **Still to come:** the eval runner that runs every topic and metric of a version in
+  one command (T044), which produces the two results files.
 
 *Trade-off:* LLM-as-judge metrics cost calls and vary a little between runs; the judges
 run at temperature 0 and use fixed rubrics to keep that small.

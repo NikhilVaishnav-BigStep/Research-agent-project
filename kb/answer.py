@@ -89,11 +89,13 @@ class Citation(_Model):
 
 
 class Context(_Model):
-    """A retrieved chunk the answer was given (for evaluation: context precision/recall)."""
+    """A retrieved chunk the answer was given (for evaluation: faithfulness, context
+    precision/recall). `text` is the chunk's text as retrieved (title line included)."""
 
     chunk_id: str
     section_id: str
     score: float
+    text: str = ""
 
 
 class Answer(_Model):
@@ -202,7 +204,9 @@ def answer_from_chunks(
     """
     if not question.strip():
         raise ValueError("question must not be empty")
-    contexts = [Context(chunk_id=h.chunk.id, section_id=h.chunk.section_id, score=h.score) for h in chunks]
+    contexts = [
+        Context(chunk_id=h.chunk.id, section_id=h.chunk.section_id, score=h.score, text=h.chunk.text) for h in chunks
+    ]
     if not chunks:
         return _not_found(question, "no_relevant_chunks", contexts, [])
 
