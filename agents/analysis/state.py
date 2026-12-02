@@ -21,7 +21,7 @@ Fields:
   longer in the report. A new invocation starts from `new_analysis_state`, which
   resets it (see there).
 * `overall_sentiment`: the overall label and justification (T027), or None.
-* `recommendations`: takeaways, opportunities, risks and next steps (T028), or None.
+* `recommendations`: takeaways, opportunities, risks and next steps (T029), or None.
   Every item names the report sections it rests on; `Recommendations.check_sections`
   rejects IDs that are not written sections of the report, and the graph runs it on
   whatever the recommendations node returns.
@@ -76,6 +76,7 @@ def section_hash(section: Section) -> str:
     return hashlib.sha256(f"{section.title}\n\n{section_text(section)}".encode()).hexdigest()
 
 
+
 class OverallSentiment(_Model):
     """Sentiment on the topic across the whole report."""
 
@@ -91,7 +92,7 @@ class RecommendationItem(_Model):
 
 
 class Recommendations(_Model):
-    """Key takeaways, opportunities, risks and suggested next steps (filled by T028)."""
+    """Key takeaways, opportunities, risks and suggested next steps (T029)."""
 
     takeaways: list[RecommendationItem] = Field(default_factory=list)
     opportunities: list[RecommendationItem] = Field(default_factory=list)

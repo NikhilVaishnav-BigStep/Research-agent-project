@@ -372,7 +372,7 @@ def test_missing_api_key_raises_config_error():
 def test_analysis_graph_end_to_end_with_fake_llm():
     rep = report(section("Market"), section("Risks"))
     llm = FakeLLM(Market=verdict("positive"), Risks=verdict("negative"), **{OVERALL: verdict("neutral")})
-    graph = build_analysis_graph({"sentiment": make_sentiment_node(llm)})
+    graph = build_analysis_graph({"sentiment": make_sentiment_node(llm), "recommendations": stubs.recommendations})
     result = run_analysis(rep, thread_id="t-1", graph=graph)
     assert {k: v.label for k, v in result["section_sentiments"].items()} == {"market": "positive", "risks": "negative"}
     assert result["overall_sentiment"].label == "neutral"
@@ -388,6 +388,8 @@ def test_llm_calls_are_traced_under_the_node():
 
     rep = report(section("Market"), section("Risks"))
     handler = Names()
-    graph = build_analysis_graph({"sentiment": make_sentiment_node(FakeLLM())})
+    graph = build_analysis_graph(
+        {"sentiment": make_sentiment_node(FakeLLM()), "recommendations": stubs.recommendations}
+    )
     graph.invoke(new_analysis_state(rep), {"callbacks": [handler]})
     assert handler.names.count("fake_sentiment_llm") == 3  # two sections + overall

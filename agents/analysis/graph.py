@@ -25,10 +25,10 @@ Each `run_analysis` / `new_analysis_state` input resets the previous results on 
 thread. The recommendations node's output is checked against the report
 (`Recommendations.check_sections`): an item citing an unknown section fails the run.
 
-Nodes run in NODE_ORDER. Sentiment is real (T027, agents/analysis/sentiment.py);
-recommendations (T028) is a stub from agents/analysis/stubs.py until its ticket lands.
-Pass `nodes=` to override any node, e.g. `{"sentiment": stubs.sentiment}` to run
-without an LLM.
+Nodes run in NODE_ORDER: sentiment (T027, agents/analysis/sentiment.py) and
+recommendations (T029, agents/analysis/recommendations.py), both LLM-backed. Pass
+`nodes=` to override any node, e.g. `{"sentiment": stubs.sentiment, "recommendations":
+stubs.recommendations}` to run without an LLM.
 """
 
 import inspect
@@ -40,7 +40,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
-from agents.analysis import stubs
+from agents.analysis.recommendations import recommendations
 from agents.analysis.sentiment import sentiment
 from agents.analysis.state import AnalysisState, Recommendations, new_analysis_state
 from core.models import Report
@@ -53,7 +53,7 @@ NODE_ORDER: tuple[str, ...] = ("sentiment", "recommendations")
 
 DEFAULT_NODES: dict[str, NodeFn] = {
     "sentiment": sentiment,
-    "recommendations": stubs.recommendations,
+    "recommendations": recommendations,
 }
 
 

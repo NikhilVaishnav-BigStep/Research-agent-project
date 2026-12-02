@@ -4,10 +4,10 @@
 **Done when (confirmed default):** a separate LangGraph analysis graph
 (`agents/analysis/`) takes a finished `Report` (`compile_report` output: verified
 sections only) with its own `AnalysisState` (report, per-section sentiment, overall
-sentiment, recommendations slot for T028, errors); nodes are overridable like the
+sentiment, recommendations slot for T029, errors); nodes are overridable like the
 research graph; it can be checkpointed; `run_analysis()` tags runs as module
 `analysis`; the docs justify the separate graph (brief, Module 2); tests are offline.
-**Blocks:** T027 (sentiment node), T028 (recommendations).
+**Blocks:** T027 (sentiment node), T029 (recommendations).
 **Branch:** `feat/T026-analysis-graph` off `main`; T027 is stacked on it.
 
 ## Why a separate graph
@@ -39,7 +39,7 @@ The brief allows either and asks for a justification (also in `agents/analysis/g
   `run_analysis(report, *, thread_id=None, graph=None)` with
   `run_config("analysis", topic=report.topic, ...)`.
 * `agents/analysis/stubs.py`: offline placeholder nodes (neutral sentiment, empty
-  recommendations) until T027/T028; also used by tests.
+  recommendations) until T027/T029; also used by tests.
 
 ## Review fixes (PR #25)
 
