@@ -61,6 +61,59 @@ def test_invalid_edits_are_explained(rows, message):
         edited_sections(rows)
 
 
+# Review on PR #49: the API needs unique section IDs, not just unique titles, and a
+# title without letters must get a clear message, not a pydantic error.
+
+
+def test_titles_that_would_share_an_id_are_rejected():
+    rows = [EditRow("Market", position=1), EditRow("Market!", position=2)]  # both slug to "market"
+    with pytest.raises(ValueError, match=r"Rows 1 and 2 would be the same section \(“market”\)"):
+        edited_sections(rows)
+
+
+def test_renamed_section_and_new_section_with_its_old_title_are_rejected():
+    rows = edit_rows(OUTLINE)
+    rows[0].title = "Market size"  # keeps the ID "market"
+    rows[2].title = "Market"  # a new section would also get "market"
+    with pytest.raises(ValueError, match=r"Rows 1 and 3 would be the same section \(“market”\)"):
+        edited_sections(rows)
+
+
+@pytest.mark.parametrize("title", ["???", "-- !! --", "…"])
+def test_title_without_letters_or_digits_is_explained(title):
+    with pytest.raises(ValueError, match=r"^Row 2: the title needs at least one letter or digit\.$"):
+        edited_sections([EditRow("Market", position=1), EditRow(title, position=2)])
+
+
+def test_renamed_existing_section_also_needs_a_letter():
+    rows = edit_rows(OUTLINE)
+    rows[1].title = "???"  # would keep its ID "policy", but the title is meaningless
+    with pytest.raises(ValueError, match="Row 2: the title needs at least one letter or digit"):
+        edited_sections(rows)
+
+
+def test_new_title_without_ascii_letters_gets_a_fallback_id():
+    sections = edited_sections([EditRow("Market", position=1), EditRow("बाज़ार का आकार", position=2)])
+    assert [s.id for s in sections] == ["market", "section-2"]
+    assert sections[1].title == "बाज़ार का आकार"
+
+
+def test_research_page_shows_the_duplicate_id_message_and_sends_nothing(fake):
+    at = page("research", fake)
+    at.text_input(key="edit_t-1_2_title").input("Market!")
+    button(at, "Continue with the edited outline").click().run()
+    assert fake.edited == [] and not at.exception
+    assert "would be the same section" in " ".join(e.value for e in at.error)
+
+
+def test_research_page_explains_a_title_without_letters(fake):
+    at = page("research", fake)
+    at.text_input(key="edit_t-1_2_title").input("???")
+    button(at, "Continue with the edited outline").click().run()
+    assert fake.edited == [] and not at.exception
+    assert "needs at least one letter or digit" in " ".join(e.value for e in at.error)
+
+
 # ------------------------------------------------------------------ change results
 
 

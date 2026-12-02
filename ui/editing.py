@@ -11,16 +11,21 @@ Outline rows: a section is dropped when `remove` is ticked or its title is blank
 blank row with other text is an error, so typed text is never lost silently).
 Subtopics are separated by ";". Sections are ordered by `position`, ties keep the
 original order. Existing sections keep their ID even when renamed; new ones get one
-from their title.
+from their title (`slugify`), or `section-<row>` when the title has letters but no
+ASCII ones (e.g. Hindi), like the planner does. Two sections that would share an ID
+("Market" and "Market!", or a renamed "Market" plus a new "Market") are an error here:
+the API checks IDs only when the run resumes, and would drop the edit without a message.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic import ValidationError
+
 from agents.research.state import ChangeRequest, Outline, OutlineSection
 from core.markdown import escape_markdown
-from core.models import Report
+from core.models import Report, slugify
 
 NEW_ROWS = 2  # blank rows offered for adding sections
 SUBTOPIC_SEPARATOR = ";"
@@ -66,8 +71,9 @@ def edited_sections(rows: Sequence[EditRow]) -> list[OutlineSection]:
     """The edited outline as sections, in position order.
 
     Raises:
-        ValueError: A row has text but no title, two sections share a title, or no
-            section is left. The message names the rows, so it can be shown as is.
+        ValueError: A row has text but no title, a title has no letter or digit, two
+            sections share a title or would share a section ID, or no section is left.
+            The message names the rows, so it can be shown as is.
     """
     kept: list[tuple[int, int, OutlineSection]] = []
     missing_title: list[int] = []
@@ -78,25 +84,44 @@ def edited_sections(rows: Sequence[EditRow]) -> list[OutlineSection]:
         if not title:
             missing_title.append(number)
             continue
+        if not any(ch.isalnum() for ch in title):
+            raise ValueError(f"Row {number}: the title needs at least one letter or digit.")
+        section_id = row.id or _new_id(title, number)
         subtopics = [" ".join(s.split()) for s in row.subtopics.split(SUBTOPIC_SEPARATOR)]
-        section = OutlineSection(
-            id=row.id,
-            title=title,
-            description=" ".join(row.description.split()),
-            subtopics=[s for s in subtopics if s],
-        )
+        try:
+            section = OutlineSection(
+                id=section_id,
+                title=title,
+                description=" ".join(row.description.split()),
+                subtopics=[s for s in subtopics if s],
+            )
+        except ValidationError as exc:  # not expected after the checks above; never show pydantic's text
+            raise ValueError(f"Row {number} is not a valid section; check its title.") from exc
         kept.append((row.position, number, section))
     if missing_title:
         raise ValueError(f"Row(s) {', '.join(map(str, missing_title))} need a title (or clear them).")
-    seen: dict[str, int] = {}
+    seen_titles: dict[str, int] = {}
+    seen_ids: dict[str, int] = {}
     for _, number, section in kept:
         key = section.title.casefold()
-        if key in seen:
-            raise ValueError(f"Rows {seen[key]} and {number} have the same title; section titles must differ.")
-        seen[key] = number
+        if key in seen_titles:
+            raise ValueError(f"Rows {seen_titles[key]} and {number} have the same title; section titles must differ.")
+        if section.id in seen_ids:
+            raise ValueError(
+                f"Rows {seen_ids[section.id]} and {number} would be the same section "
+                f"(“{section.id}”); give them clearly different titles."
+            )
+        seen_titles[key] = number
+        seen_ids[section.id] = number
     if not kept:
         raise ValueError("The outline needs at least one section.")
     return [section for _, _, section in sorted(kept, key=lambda item: (item[0], item[1]))]
+
+
+def _new_id(title: str, row_number: int) -> str:
+    """ID for a new section: the title's slug, or `section-<row>` for a title whose
+    letters aren't ASCII (the planner's rule)."""
+    return slugify(title) or f"section-{row_number}"
 
 
 # ------------------------------------------------------------------ change requests
