@@ -32,7 +32,7 @@ LangGraph keeps only a string repr of a failed task's error, so the cause is not
 import logging
 import threading
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from langchain_core.exceptions import ModelError
@@ -404,29 +404,32 @@ class ResearchRuns:
             raise RunNotFoundError(thread_id)
         return values["topic"]
 
-    def verified_report(self, thread_id: str) -> Report:
+    def verified_report(self, thread_id: str, *, purpose: Literal["ingest", "analyse"] = "ingest") -> Report:
         """The finished run's report with only its verified sections (`compile_report`),
-        for the knowledge base (T036).
+        for the knowledge base (T036) and the analysis (T030). `purpose` only words the
+        conflict messages.
 
         Raises:
             RunNotFoundError: unknown thread_id.
             RunConflictError: the run hasn't completed, its report failed citation
                 integrity, or no section was verified.
         """
+        done = {"ingest": "ingested", "analyse": "analysed"}[purpose]
         snapshot = self._snapshot(thread_id)
         values = snapshot.values
         if not values:
             raise RunNotFoundError(thread_id)
         status, _ = self._status(thread_id, snapshot)
         if status != "completed":
-            raise RunConflictError(f"the run is {status.replace('_', ' ')}; only a completed run can be ingested")
+            raise RunConflictError(f"the run is {status.replace('_', ' ')}; only a completed run can be {done}")
         try:
             report = compile_report(values)
         except ValueError as exc:  # pydantic ValidationError included: citation integrity
-            logger.error("kb.integrity_failed thread_id=%s error_type=%s", thread_id, type(exc).__name__)
-            raise RunConflictError("the run's report failed citation integrity; it can't be ingested") from exc
+            logger.error("%s.integrity_failed thread_id=%s error_type=%s",
+                         "kb" if purpose == "ingest" else "analysis", thread_id, type(exc).__name__)
+            raise RunConflictError(f"the run's report failed citation integrity; it can't be {done}") from exc
         if not report.sections:
-            raise RunConflictError("the run has no verified sections to ingest")
+            raise RunConflictError(f"the run has no verified sections to {purpose}")
         return report
 
     def _snapshot(self, thread_id: str) -> StateSnapshot:

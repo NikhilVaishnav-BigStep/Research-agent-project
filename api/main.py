@@ -11,6 +11,8 @@ Run it locally (one worker, default 127.0.0.1 bind):
     curl localhost:8000/research/<thread_id>                  # status + report
     curl -X POST localhost:8000/research/<thread_id>/feedback \\
          -H 'content-type: application/json' -d '{"instruction": "Make section 2 more detailed"}'
+    curl -X POST localhost:8000/analysis/<thread_id>          # sentiment + recommendations
+    curl localhost:8000/analysis/<thread_id>                  # the stored analysis (+ stale)
 
 Runs pause after the planner until the outline is approved or edited (T017). They are
 stored in the SQLite checkpoint file (`CHECKPOINT_DB`), so a paused run survives a
@@ -31,7 +33,10 @@ from contextlib import asynccontextmanager
 from fastapi import BackgroundTasks, FastAPI, Request, Response
 
 from agents.research.approval import OutlineDecision
+from api.analysis import ReportAnalyses
 from api.errors import (
+    ANALYSE_ERRORS,
+    ANALYSIS_GET_ERRORS,
     CHAT_ERRORS,
     DECIDE_ERRORS,
     FEEDBACK_ERRORS,
@@ -43,6 +48,7 @@ from api.errors import (
 from api.kb import ReportKnowledgeBase
 from api.runs import ResearchRuns, RunNotFoundError
 from api.schemas import (
+    AnalysisResponse,
     ChatRequest,
     ChatResponse,
     DecisionResponse,
@@ -55,8 +61,13 @@ from api.schemas import (
 )
 
 
-def create_app(runs: ResearchRuns | None = None, kb: ReportKnowledgeBase | None = None) -> FastAPI:
-    """Build the API around `runs` and `kb`, or open SQLite-backed ones at startup when not given.
+def create_app(
+    runs: ResearchRuns | None = None,
+    kb: ReportKnowledgeBase | None = None,
+    analyses: ReportAnalyses | None = None,
+) -> FastAPI:
+    """Build the API around `runs`, `kb` and `analyses`, or open SQLite-backed ones at
+    startup when not given.
 
     POST routes are sync `def`, so blocking LLM calls run in FastAPI's threadpool. GET and
     /health are `async`: they only read state, so polling never waits on that pool.
@@ -65,14 +76,18 @@ def create_app(runs: ResearchRuns | None = None, kb: ReportKnowledgeBase | None 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Opened here, not at import, so importing api.main touches no settings or files.
-        owned_runs = owned_kb = None
+        owned_runs = owned_kb = owned_analyses = None
         if runs is None:
             owned_runs = app.state.runs = ResearchRuns.from_settings()
         if kb is None:
             owned_kb = app.state.kb = ReportKnowledgeBase.from_settings(app.state.runs)
+        if analyses is None:
+            owned_analyses = app.state.analyses = ReportAnalyses.from_settings(app.state.runs)
         try:
             yield
         finally:
+            if owned_analyses is not None:
+                owned_analyses.close()
             if owned_kb is not None:
                 owned_kb.close()
             if owned_runs is not None:
@@ -83,6 +98,8 @@ def create_app(runs: ResearchRuns | None = None, kb: ReportKnowledgeBase | None 
         app.state.runs = runs
     if kb is not None:
         app.state.kb = kb
+    if analyses is not None:
+        app.state.analyses = analyses
 
     install_error_handlers(app)  # one error body for every error (api/errors.py)
 
@@ -91,6 +108,9 @@ def create_app(runs: ResearchRuns | None = None, kb: ReportKnowledgeBase | None 
 
     def get_kb(request: Request) -> ReportKnowledgeBase:
         return request.app.state.kb
+
+    def get_analyses(request: Request) -> ReportAnalyses:
+        return request.app.state.analyses
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -167,6 +187,18 @@ def create_app(runs: ResearchRuns | None = None, kb: ReportKnowledgeBase | None 
             citations=answer.citations,
             reason=answer.reason,
         )
+
+    @app.post("/analysis/{thread_id}", response_model=AnalysisResponse, responses=ANALYSE_ERRORS)
+    def analyse_report(thread_id: str, request: Request) -> AnalysisResponse:
+        """Analyse the completed run's verified report (T030): per-section and overall
+        sentiment, per-source sentiment and recommendations. Waits until done; run it
+        again to replace the earlier analysis (e.g. after feedback)."""
+        return get_analyses(request).analyse(thread_id)
+
+    @app.get("/analysis/{thread_id}", response_model=AnalysisResponse, responses=ANALYSIS_GET_ERRORS)
+    def get_analysis(thread_id: str, request: Request) -> AnalysisResponse:  # blocking SQLite reads: threadpool
+        """The run's stored analysis; `stale` is true if the report changed since."""
+        return get_analyses(request).get(thread_id)
 
     return app
 
