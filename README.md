@@ -205,7 +205,7 @@ The UI finds the API through `API_URL` and needs no LLM or search keys itself. R
 |---|---|
 | Research | Enter a topic, review the planned outline and approve it, or edit it first (rename, reorder, remove or add sections and subtopics), then follow progress until the report is ready |
 | Report | The report with clickable citations (each number opens its source) and a Markdown download; paste a run ID to open an earlier run. Once it is ready, **Request a change** ("Make section 2 more detailed", "Replace the weak sources in section 3"): only the affected sections are redone, the result is shown and the updated sections are marked "(updated)" |
-| Analysis | Placeholder until T030 (use the [Python API](#analysis) meanwhile) |
+| Analysis | Run the analysis of a finished report (or re-show the stored one): overall and per-section sentiment badges with justifications, recommendation cards (takeaways, opportunities, risks, next steps) naming their sections, and per-source sentiment with scores; warns when the report changed since |
 | Chat | Placeholder until T037 (use the [chat API](#knowledge-base-and-chatbot) meanwhile) |
 | Evaluation | Placeholder until T044–T046 (see [Evaluation](#evaluation)) |
 
@@ -270,7 +270,16 @@ result["source_sentiments"]                          # by source ID
 - **Per-source sentiment** (`agents/analysis/source_sentiment.py`) needs no key: it classifies the page text of every cited source with a local Hugging Face model (`HF_SENTIMENT_MODEL`) and aggregates the passages per source into `result["source_sentiments"][source_id]` (label, mean negative/neutral/positive scores, passage counts). The first run downloads the model (about 500 MB, cached by Hugging Face afterwards), and it runs on the CPU inside the analysis run. Set `SOURCE_SENTIMENT_ENABLED=false` to skip it.
 - **Limitation:** the default sentiment model was trained on tweets; on factual article text it leans towards `neutral`, so "neutral" often means "factual". Look at the mean `scores` for how close the other labels came.
 
-An API route and the UI page come with T030.
+Through the API (or the UI's Analysis page), for a `completed` run:
+
+```bash
+curl -X POST http://127.0.0.1:8000/analysis/<thread_id>   # 200, waits until done (several LLM calls + local model)
+curl http://127.0.0.1:8000/analysis/<thread_id>           # 200, the stored analysis; 404 NOT_ANALYSED before the first run
+```
+
+- The response holds the analysed `report` (verified sections only), `section_sentiments` (report order), `overall_sentiment`, `source_sentiments` (cited sources, reference order), `recommendations` (each item names its report sections) and `errors`. Justifications and recommendation texts are plain text; escape them when rendering.
+- The analysis is stored (same SQLite file as the runs, separate threads `analysis:<thread_id>`), so `GET` re-reads it without LLM calls, also while a new analysis of the run is running. `stale` is `true` when the report has changed since (e.g. after feedback); `POST` again to redo it. A failed analysis keeps the previous one.
+- Like ingest, it needs a `completed` run with verified sections (else `409`); a second analysis of the same run while one is running is `409`, more than 4 analyses at once `429` (`MAX_ACTIVE_ANALYSES`).
 
 ## Evaluation
 
@@ -373,13 +382,14 @@ Every error response has the same body; `fields` appears only on `422`:
 | Status | `code` | When |
 |---|---|---|
 | `404` | `NOT_FOUND` | Unknown `thread_id` or route |
+| `404` | `NOT_ANALYSED` | `GET /analysis/{thread_id}` before the run was analysed (`POST /analysis/{thread_id}` first) |
 | `405` | `METHOD_NOT_ALLOWED` | Wrong HTTP method; see the `Allow` header |
-| `409` | `RUN_CONFLICT` | Outline decision for a run that isn't waiting for one; feedback or ingest for a run that isn't completed (or ingest with no verified section) |
+| `409` | `RUN_CONFLICT` | Outline decision for a run that isn't waiting for one; feedback, ingest or analysis for a run that isn't completed (or ingest/analysis with no verified section); analysing a run that is already being analysed |
 | `409` | `NOT_INGESTED` | Chat before the report was ingested |
 | `409` | `REINGEST_REQUIRED` | The report was ingested with another embeddings model; ingest it again |
 | `409` | `SESSION_CONFLICT` | The chat `session_id` belongs to another report; omit it to start a new session |
 | `422` | `VALIDATION_ERROR` | Invalid body or path; `fields` gives each location and reason, without the submitted value |
-| `429` | `TOO_MANY_RUNS` | 8 runs are already executing; try again later |
+| `429` | `TOO_MANY_RUNS` | 8 runs (or 4 analyses) are already executing; try again later |
 | `500` | `INTERNAL_ERROR` | A bug; the traceback is in the server log |
 | `502` | `PLANNER_ERROR` | The planner returned an unusable outline after its retries |
 | `502` | `ANSWER_ERROR` | The chat LLM didn't return a usable answer |
@@ -389,7 +399,7 @@ Every error response has the same body; `fields` appears only on `422`:
 | `503` | `CONFIG_ERROR` | A required API key is missing; the message names the variable |
 | other | `HTTP_ERROR` | Any other HTTP error from the framework (none expected today) |
 
-Branch on `code` (and `Retry-After`), not on `message`. Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from requests that call a provider directly: starting a run (the planner), feedback, ingest and chat. A provider failure later in a run (it runs in the background) ends the run as `failed` with `RUN_FAILED`.
+Branch on `code` (and `Retry-After`), not on `message`. Messages are fixed text, so provider responses, URLs and LLM output never reach the client; details are in the server log. `502`/`503` provider errors come from requests that call a provider directly: starting a run (the planner), feedback, ingest, chat and analysis. A provider failure later in a run (it runs in the background) ends the run as `failed` with `RUN_FAILED`.
 
 ## Development
 

@@ -16,6 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agents.analysis.state import OverallSentiment, Recommendations, SectionSentiment, SourceSentiment
 from agents.research.state import ChangeRequest, ErrorRecord, Outline
 from core.models import Report
 from kb.answer import AnswerStatus, Citation, NotFoundReason
@@ -45,6 +46,7 @@ ErrorCode = Literal[
     "REINGEST_REQUIRED",
     "SESSION_CONFLICT",
     "ANSWER_ERROR",
+    "NOT_ANALYSED",
 ]
 
 
@@ -154,6 +156,28 @@ class ChatResponse(BaseModel):
     answer: str
     citations: list[Citation]
     reason: NotFoundReason | None = None
+
+
+# --- Analysis of a finished report (T030) -------------------------------------------
+
+
+class AnalysisResponse(BaseModel):
+    """Returned by `POST /analysis/{thread_id}` and `GET /analysis/{thread_id}`.
+
+    `report` is the report that was analysed (verified sections only); every result points
+    into it by section ID or source ID. `stale` is True when the run's report has changed
+    since (e.g. after feedback): run the analysis again. Justifications and recommendation
+    texts are LLM output in plain text: clients must escape them when rendering.
+    """
+
+    thread_id: str
+    report: Report
+    stale: bool = False
+    section_sentiments: list[SectionSentiment] = Field(description="In report order.")
+    overall_sentiment: OverallSentiment | None
+    source_sentiments: list[SourceSentiment] = Field(description="Cited sources, in reference order.")
+    recommendations: Recommendations | None
+    errors: list[ErrorRecord]
 
 
 # --- Feedback on a finished report (T020) -------------------------------------------
