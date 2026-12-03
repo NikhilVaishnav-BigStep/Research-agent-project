@@ -119,8 +119,10 @@ def _number(text: str | None) -> float | None:
 def load_results(path: str | Path, *, extra_metrics: Sequence[str] = ()) -> Results:
     """Results by topic: the METRICS columns (plus `extra_metrics`), per topic. Other
     columns (ids, attempt numbers, seeds, a pandas index, ...) are ignored even when
-    numeric, so they never show up as metrics. If a topic has several rows (e.g. a
-    failed run and its rerun), the last one counts. A BOM (Excel) is ignored.
+    numeric, so they never show up as metrics. Rows the eval runner marked failed (a
+    `status` other than `ok`) are skipped: their metrics are partial. If a topic has
+    several remaining rows (e.g. a run and its rerun), the last one counts, so a failed
+    rerun never replaces a good row. A BOM (Excel) is ignored.
 
     Raises:
         ValueError: The file has no topic id column, or no rows.
@@ -137,7 +139,8 @@ def load_results(path: str | Path, *, extra_metrics: Sequence[str] = ()) -> Resu
         results: Results = {}
         for row in reader:
             topic = (row.get(id_column) or "").strip()
-            if not topic:
+            status = (row.get("status") or "").strip()
+            if not topic or status not in ("", "ok"):
                 continue
             results[topic] = {
                 column: number
@@ -145,7 +148,7 @@ def load_results(path: str | Path, *, extra_metrics: Sequence[str] = ()) -> Resu
                 if column in wanted and (number := _number(text)) is not None
             }
     if not results:
-        raise ValueError(f"{path}: no result rows")
+        raise ValueError(f"{path}: no result rows (rows with status other than ok are skipped)")
     return results
 
 

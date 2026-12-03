@@ -4,7 +4,10 @@
     uv run python -m eval.run --version without-verify     # -> eval/results/without-verify.csv
     uv run python -m eval.compare eval/results/with-verify.csv eval/results/without-verify.csv
 
-For each topic of `eval/test_set.json`, in order:
+Before the first topic, the runner checks what every topic needs, so a setup problem
+costs no quota: the results file (its columns, UTF-8), RAGAS, and the LLM and embeddings
+(built once and shared, so a missing key fails here). Then, for each topic of
+`eval/test_set.json`, in order:
 
 1. **Research:** `eval.versions.run_version(version, topic)` (no outline approval), traced
    with a fresh `thread_id` (`eval-<version>-<topic id>-<8 hex>`), then `compile_report`.
@@ -16,19 +19,28 @@ For each topic of `eval/test_set.json`, in order:
 4. **System metrics** (`eval.system_metrics`, T043): latency, tokens, cost, LLM and tool
    calls of the research run, read from LangSmith. Only when tracing is on
    (`LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY`); otherwise those columns stay blank.
-   LangSmith ingests traces in the background, so the run is polled a few times.
+   LangSmith shows a finished run a few seconds later, and its API can fail for a moment,
+   so it is polled a few times. If it still fails, the system columns stay blank and
+   `system_error` says why; the topic's quality metrics still count.
 
 Each topic's row is appended to the CSV (`eval/results/<version>.csv` by default) as soon
 as it is done, so a crash or Ctrl+C keeps the finished topics. Rerunning appends again;
-`eval.compare` reads the last row per topic. The report-quality and system columns are
+`eval.compare` reads the last row per topic and skips failed rows, so a failed rerun
+never replaces a good result. The report-quality and system columns are
 `eval.compare.metric_row`'s, so the comparison reads them as they are; the chatbot columns
 come after them (compare them with `--extra-metrics`).
 
 A topic that fails (a provider error, malformed judge output...) gets a row with
 `status=error`, the metrics computed before the failure and the error, and the run goes
-on; the exit code is then 1. A missing API key (`ConfigError`) or missing RAGAS stops the
-whole run, since every topic would fail the same way. Judging spends LLM quota: several
-judge calls per topic plus the research run itself.
+on; the exit code is then 1. A `ConfigError` or missing RAGAS during a topic (e.g. a key
+only one step needs) writes that topic's row, then stops the run, since every later topic
+would fail the same way.
+
+The disk cache of searches and page reads (`CACHE_ENABLED`) is switched off for the run
+by default: otherwise the version run second reuses the first one's searches and reads,
+and its latency drops for reasons that have nothing to do with the version. `--use-cache`
+keeps it (cheaper reruns while trying things out); the `cache` column records which.
+Judging spends LLM quota: several judge calls per topic plus the research run itself.
 """
 
 import argparse
@@ -36,6 +48,7 @@ import csv
 import importlib.util
 import json
 import logging
+import os
 import sys
 import time
 import uuid
@@ -60,7 +73,7 @@ RESULTS_DIR = PROJECT_ROOT / "eval" / "results"
 SYSTEM_METRICS_ATTEMPTS = 6
 SYSTEM_METRICS_WAIT_S = 5.0
 
-ID_COLUMNS = ["topic_id", "topic", "version", "thread_id", "status", "error", "sections", "sources"]
+ID_COLUMNS = ["topic_id", "topic", "version", "thread_id", "status", "error", "cache", "sections", "sources"]
 REPORT_COLUMNS = ["citation_validity", "groundedness", "hallucination_rate", "coverage", "source_diversity", "structure"]
 CHATBOT_COLUMNS = [
     "faithfulness", "answer_relevancy", "context_precision", "context_recall",
@@ -70,9 +83,22 @@ SYSTEM_COLUMNS = [
     "latency_s", "total_tokens", "prompt_tokens", "completion_tokens", "cost_usd",
     "llm_calls", "tool_calls", "search_calls",
 ]
-COLUMNS = ID_COLUMNS + REPORT_COLUMNS + CHATBOT_COLUMNS + SYSTEM_COLUMNS
+COLUMNS = ID_COLUMNS + REPORT_COLUMNS + CHATBOT_COLUMNS + SYSTEM_COLUMNS + ["system_error"]
 
 Row = dict[str, Any]
+
+
+class SystemMetricsError(Exception):
+    """LangSmith could not be read (API or network error on every attempt)."""
+
+
+class TopicAborted(Exception):
+    """A topic hit an error every later topic would hit too (`ConfigError`, missing
+    RAGAS). `row` is the topic's row so far; the original error is `__cause__`."""
+
+    def __init__(self, row: Row):
+        super().__init__(row.get("error"))
+        self.row = row
 
 
 # --- test set -------------------------------------------------------------------------------
@@ -110,19 +136,37 @@ def langsmith_system_metrics(
 ) -> RunMetrics | None:
     """The research run's system metrics from LangSmith, or None when tracing is off.
 
-    Polls until the run is there and finished (`latency_s` set), at most `attempts` times;
-    after that, returns what LangSmith has (None if nothing)."""
+    Polls until the run is there and finished (`latency_s` set), at most `attempts` times.
+    An API or network error counts as a failed attempt. After the last attempt: what
+    LangSmith has (None if nothing), or SystemMetricsError if that attempt failed too.
+
+    Raises:
+        SystemMetricsError: The last attempt failed (the error is its `__cause__`).
+        ConfigError: From settings, at once (no retry).
+    """
     settings = settings or get_settings()
     if not (settings.langsmith_tracing and settings.langsmith_api_key):
         return None
     runs: list[RunMetrics] = []
-    for attempt in range(attempts):
-        runs = [m for m in fetch(thread_id, settings=settings) if m.module == "research"]
-        if runs and all(m.latency_s is not None for m in runs):
-            break
+    error: Exception | None = None
+    for attempt in range(max(attempts, 1)):
+        error = None
+        try:
+            runs = [m for m in fetch(thread_id, settings=settings) if m.module == "research"]
+        except ConfigError:
+            raise
+        except Exception as exc:  # LangSmith SDK, HTTP and network errors: system metrics are best effort
+            error = exc
+            logger.warning("eval.run.system_metrics_failed thread_id=%s attempt=%d error=%s",
+                           thread_id, attempt + 1, type(exc).__name__)
+        else:
+            if runs and all(m.latency_s is not None for m in runs):
+                break
         if attempt < attempts - 1:
             sleep(wait_s)
     else:
+        if error is not None:
+            raise SystemMetricsError(f"LangSmith: {type(error).__name__}: {error}") from error
         logger.warning("eval.run.system_metrics_incomplete thread_id=%s runs=%d", thread_id, len(runs))
     return _combine(runs) if runs else None
 
@@ -142,6 +186,10 @@ def chatbot_row(metrics: ChatbotMetrics) -> Row:
         "false_refusal_rate": refusals.false_refusal_rate,
         "chat_errors": len(metrics.errors),
     }
+
+
+def _error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
 
 
 def run_topic(
@@ -167,18 +215,24 @@ def run_topic(
         llm: Judge and chatbot model (default `get_llm(temperature=0)` in each metric).
         embeddings, client: Knowledge-base embeddings and Chroma client (defaults from config).
         check_url: URL check for citation validity.
-        system_fn: thread_id -> the research run's RunMetrics, or None.
+        system_fn: thread_id -> the research run's RunMetrics, or None; may raise
+            SystemMetricsError (recorded in `system_error`, the topic still counts).
         **chatbot_kwargs: Passed to `chatbot_metrics` (e.g. `evaluate_fn`, `run_config`).
 
-    A failure after the research run returns the row so far with `status="error"`;
-    `ConfigError` and `RagasNotInstalledError` propagate.
+    A failure returns the row so far with `status="error"`.
+
+    Raises:
+        TopicAborted: `ConfigError` or `RagasNotInstalledError`; carries the row so far.
     """
     from agents.research.compile import compile_report
     from eval.versions import run_version
     from kb.store import ingest_report
 
     thread_id = thread_id or f"eval-{version}-{case['id']}-{uuid.uuid4().hex[:8]}"
-    row: Row = {"topic_id": case["id"], "topic": case["topic"], "version": version, "thread_id": thread_id}
+    row: Row = {
+        "topic_id": case["id"], "topic": case["topic"], "version": version, "thread_id": thread_id,
+        "cache": "on" if get_settings().cache_enabled else "off",
+    }
     try:
         state = run_version(version, case["topic"], thread_id=thread_id, overrides=overrides)
         report = compile_report(state)
@@ -194,14 +248,19 @@ def run_topic(
             thread_id, report, case["chat_qa"], llm=llm, embeddings=embeddings, client=client, **chatbot_kwargs
         )
         row.update(chatbot_row(chat))
-        system = system_fn(thread_id)
-        if system is not None:
-            row.update(metric_row(system=system))
-    except (ConfigError, RagasNotInstalledError):
-        raise
+        try:
+            system = system_fn(thread_id)
+        except SystemMetricsError as exc:
+            logger.warning("eval.run.no_system_metrics topic_id=%s", case["id"])
+            row["system_error"] = str(exc)
+        else:
+            if system is not None:
+                row.update(metric_row(system=system))
+    except (ConfigError, RagasNotInstalledError) as exc:
+        raise TopicAborted({**row, "status": "error", "error": _error(exc)}) from exc
     except Exception as exc:  # one topic's failure must not lose the others' results
         logger.exception("eval.run.topic_failed topic_id=%s", case["id"])
-        return {**row, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
+        return {**row, "status": "error", "error": _error(exc)}
     return {**row, "status": "ok"}
 
 
@@ -212,23 +271,35 @@ def results_path(version: str) -> Path:
     return RESULTS_DIR / f"{version}.csv"
 
 
+def check_results_file(path: str | Path) -> bool:
+    """Whether `path` can take results rows; True if it needs a header (new or empty).
+
+    Raises:
+        ValueError: The file has other columns or isn't UTF-8 (e.g. re-saved by Excel).
+    """
+    path = Path(path)
+    if not path.exists() or not path.stat().st_size:
+        return True
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as f:
+            header = next(csv.reader(f), [])
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not UTF-8 (re-saved by Excel?); write the results to a new file (--out)") from exc
+    if header != COLUMNS:
+        raise ValueError(f"{path} has other columns; write the results to a new file (--out)")
+    return False
+
+
 def append_row(path: str | Path, row: Row) -> None:
     """Append `row` (COLUMNS; None and missing are blank) to `path`, writing the header
     to a new or empty file.
 
     Raises:
-        ValueError: The file exists with other columns (e.g. not a results file).
+        ValueError: See `check_results_file`.
     """
     path = Path(path)
-    if path.exists() and path.stat().st_size:
-        with path.open(newline="", encoding="utf-8-sig") as f:
-            header = next(csv.reader(f), [])
-        if header != COLUMNS:
-            raise ValueError(f"{path} has other columns; write the results to a new file (--out)")
-        write_header = False
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_header = True
+    write_header = check_results_file(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS)
         if write_header:
@@ -240,7 +311,21 @@ def _summary(row: Row) -> str:
     if row["status"] != "ok":
         return f"error: {row['error']}"
     shown = ["groundedness", "coverage", "faithfulness", "correct_refusal_rate", "latency_s"]
-    return ", ".join(f"{c} {row[c]:.2f}" for c in shown if row.get(c) is not None) or "ok"
+    text = ", ".join(f"{c} {row[c]:.2f}" for c in shown if row.get(c) is not None) or "ok"
+    return text + (f" (no system metrics: {row['system_error']})" if row.get("system_error") else "")
+
+
+def _models(topic_kwargs: dict[str, Any]) -> None:
+    """Build the LLM and embeddings once, before any topic: a missing key or unknown
+    provider fails here instead of after a topic's research run."""
+    if topic_kwargs.get("llm") is None:
+        from core.llm import get_llm
+
+        topic_kwargs["llm"] = get_llm(temperature=0)
+    if topic_kwargs.get("embeddings") is None:
+        from kb.embeddings import get_embeddings
+
+        topic_kwargs["embeddings"] = get_embeddings()
 
 
 def run_eval(
@@ -253,16 +338,27 @@ def run_eval(
 ) -> list[Row]:
     """`run_topic` for every case, each row appended to `out` when done. Returns the rows.
 
+    Checks the version, the results file, the LLM and the embeddings before the first topic.
+
     Raises:
-        ValueError: Unknown version, or `out` is a file with other columns.
+        ValueError: Unknown version, or `out` can't take results rows.
+        ConfigError / RagasNotInstalledError: Before the first topic, or during one (that
+            topic's row is written first).
     """
     if version not in VERSIONS:
         raise ValueError(f"unknown version {version!r}; expected one of {sorted(VERSIONS)}")
+    check_results_file(out)
+    _models(topic_kwargs)
     cases = list(cases)
     rows = []
     for n, case in enumerate(cases, start=1):
         echo(f"[{n}/{len(cases)}] {case['id']}: {case['topic']}")
-        row = run_topic(case, version, **topic_kwargs)
+        try:
+            row = run_topic(case, version, **topic_kwargs)
+        except TopicAborted as stop:
+            append_row(out, stop.row)
+            echo(f"    stopped: {stop.row['error']}")
+            raise stop.__cause__ from None
         append_row(out, row)
         echo(f"    {_summary(row)}")
         rows.append(row)
@@ -278,6 +374,15 @@ def _require_ragas() -> None:
         raise RagasNotInstalledError("RAGAS is not installed: run `uv sync --group eval`")
 
 
+def _disable_cache() -> None:
+    """Switch the search/page cache off for this process (every later `get_settings()`)."""
+    from tools.cache import _default_cache
+
+    os.environ["CACHE_ENABLED"] = "false"
+    get_settings.cache_clear()
+    _default_cache.cache_clear()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m eval.run",
@@ -288,8 +393,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--test-set", type=Path, default=TEST_SET_PATH, help="test set JSON (default eval/test_set.json)")
     parser.add_argument("--out", type=Path, help="results CSV (default eval/results/<version>.csv); rows are appended")
+    parser.add_argument(
+        "--use-cache", action="store_true",
+        help="keep the search/page disk cache on (cheaper, but the versions' latencies aren't comparable)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    if not args.use_cache:
+        _disable_cache()
     out = args.out or results_path(args.version)
     try:
         _require_ragas()
@@ -306,8 +417,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
-    "COLUMNS", "append_row", "chatbot_row", "langsmith_system_metrics", "load_test_set", "main",
-    "results_path", "run_eval", "run_topic",
+    "COLUMNS", "SystemMetricsError", "TopicAborted", "append_row", "chatbot_row", "check_results_file",
+    "langsmith_system_metrics", "load_test_set", "main", "results_path", "run_eval", "run_topic",
 ]
 
 if __name__ == "__main__":

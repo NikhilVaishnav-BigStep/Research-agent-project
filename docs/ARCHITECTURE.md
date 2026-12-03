@@ -478,8 +478,9 @@ embeddings model and must be tuned again if the model changes.
 ## Module 4: Evaluation and observability
 
 The system is scored on a fixed test set and runs are traced in LangSmith, so versions
-can be compared on the same topics. The metrics exist as functions; the runner that
-applies them to every topic in one command is T044.
+can be compared on the same topics. The metrics exist as functions; the eval runner
+(T044, `uv run python -m eval.run --version <name>`) applies them to every topic in one
+command.
 
 | Metric | Brief | Where | How |
 |---|---|---|---|
@@ -510,8 +511,13 @@ applies them to every topic in one command is T044.
   and which version is better), Mermaid charts, a per-topic table and a findings
   summary (`uv run python -m eval.compare A.csv B.csv`). `metric_row` fixes the
   results columns, so the runner and the comparison agree on names.
-* **Still to come:** the eval runner that runs every topic and metric of a version in
-  one command (T044), which produces the two results files.
+* **Eval runner (T044):** `eval/run.py` runs every test topic through one version,
+  computes every metric (citation, report, chatbot and system) and appends one row per
+  topic to `eval/results/<version>.csv` as each topic finishes. A failed topic is written
+  with `status=error` and the run goes on; the comparison ignores error rows, so a failed
+  rerun never replaces a good result. The LLM, embeddings, RAGAS and the results file are
+  checked before the first topic, and the disk cache is off by default, so the version run
+  second doesn't reuse the first one's searches and page reads (which would skew latency).
 
 *Trade-off:* LLM-as-judge metrics cost calls and vary a little between runs; the judges
 run at temperature 0 and use fixed rubrics to keep that small.
