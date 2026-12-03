@@ -332,7 +332,7 @@ row = {"topic_id": case["id"], **metric_row(citation=citation_metrics(report),
                                             report=report_metrics(report, case["expected_aspects"]))}
 ```
 
-Write one row per topic and version to `eval/results/with-verify.csv` and `eval/results/without-verify.csv` (`metric_row` also takes `system=` for latency, tokens and cost), then compare them:
+The eval runner (below) writes these rows for every topic. Run it once per version, then compare the two files:
 
 ```bash
 uv run python -m eval.compare eval/results/with-verify.csv eval/results/without-verify.csv \
@@ -340,6 +340,23 @@ uv run python -m eval.compare eval/results/with-verify.csv eval/results/without-
 ```
 
 The report has a table of every metric (mean per version over the topics both ran, the difference and the better version), Mermaid charts, a per-topic table and the findings: what verification changed in quality and what it cost. The findings are also printed.
+
+### Eval runner: all topics, all metrics
+
+One command runs every topic of `eval/test_set.json` through one version and writes every metric to a results CSV:
+
+```bash
+uv sync --group eval                                   # once: RAGAS, for the chatbot metrics
+uv run python -m eval.run                              # version with-verify -> eval/results/with-verify.csv
+uv run python -m eval.run --version without-verify     # -> eval/results/without-verify.csv
+```
+
+For each topic it runs the research graph (no outline approval), computes citation validity, groundedness, coverage, source diversity and structure, adds the report to the knowledge base and asks its chat questions (RAGAS scores and "I don't know" accuracy), then reads latency, tokens and cost from LangSmith. The system columns stay blank unless tracing is on (`LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`).
+
+- One row per topic, appended as soon as the topic is done, so an interrupted run keeps the finished topics. A rerun appends again; `eval.compare` uses the last row per topic. `--out` writes elsewhere, `--test-set` reads another test set.
+- A topic that fails gets `status=error`, its error and the metrics computed before it failed; the other topics still run and the exit code is 1. A missing API key or RAGAS stops the run before any topic.
+- Columns: `topic_id`, `topic`, `version`, `thread_id`, `status`, `error`, `sections`, `sources`; the report-quality and system metrics under the names `eval.compare` reads; and the chatbot metrics `faithfulness`, `answer_relevancy`, `context_precision`, `context_recall`, `correct_refusal_rate`, `false_refusal_rate`, `chat_errors` (compare them with `--extra-metrics`).
+- It spends LLM quota: a full research run plus the judge calls for every topic. Each run's reports are added to the knowledge base (`CHROMA_DIR`) under their `thread_id`.
 
 ## API errors
 

@@ -23,6 +23,7 @@ uv run pytest -m e2e                           # browser end-to-end tests (once:
 uv add <pkg>   /   uv add --dev <pkg>          # then mirror the dependency in requirements.txt
 uv add --group eval <pkg>                      # eval-only (e.g. ragas): mirror it in requirements-eval.txt instead
 uv sync --group eval                           # install the optional eval group (RAGAS, for eval/chatbot_metrics.py)
+uv run python -m eval.run --version with-verify   # eval runner: all topics, all metrics -> eval/results/<version>.csv (spends LLM quota)
 ```
 
 No linter/formatter is configured in `pyproject.toml`. `pythonpath = ["."]` is set for pytest, so imports are top-level (`from core.config import ...`).
