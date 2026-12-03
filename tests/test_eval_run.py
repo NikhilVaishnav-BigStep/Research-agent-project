@@ -342,13 +342,36 @@ def test_system_metrics_wait_for_the_finished_research_run():
     assert m == SYSTEM and len(calls) == 3 and waits == [1.0, 1.0]
 
 
-def test_system_metrics_give_up_with_what_langsmith_has():
-    running = SYSTEM.model_copy(update={"latency_s": None})
-    fetch, calls = traced([running])
+@pytest.mark.parametrize(
+    ("runs", "message"),
+    [
+        # Unfinished root run: no latency, zero tokens, partial call counts.
+        ([SYSTEM.model_copy(update={"latency_s": None, "total_tokens": 0, "llm_calls": 3})], "not finished"),
+        ([], "no research run found"),
+    ],
+)
+def test_system_metrics_never_return_partial_numbers(runs, message):
+    fetch, calls = traced(runs)
 
-    m = runner.langsmith_system_metrics("t", settings=ON, fetch=fetch, sleep=lambda s: None, attempts=3)
+    with pytest.raises(runner.SystemMetricsError, match=f"{message} after 3 attempts"):
+        runner.langsmith_system_metrics("t", settings=ON, fetch=fetch, sleep=lambda s: None, attempts=3)
+    assert len(calls) == 3
 
-    assert m == running and len(calls) == 3
+
+def test_an_unfinished_langsmith_run_leaves_the_system_columns_blank(hooks, tmp_path):
+    unfinished = SYSTEM.model_copy(update={"latency_s": None, "total_tokens": 0, "llm_calls": 3})
+    fetch, _ = traced([unfinished])
+    hooks["system_fn"] = lambda thread_id: runner.langsmith_system_metrics(
+        thread_id, settings=ON, fetch=fetch, sleep=lambda s: None, attempts=2
+    )
+    out = tmp_path / "out.csv"
+
+    runner.run_eval([CASE], WITH_VERIFY, out, echo=lambda line: None, **hooks)
+
+    saved = read_rows(out)[0]
+    assert saved["status"] == "ok" and "not finished" in saved["system_error"]
+    assert all(saved[c] == "" for c in runner.SYSTEM_COLUMNS)  # nothing partial for compare to average
+    assert "total_tokens" not in cmp.load_results(out)["topic_01"]
 
 
 def test_a_langsmith_error_is_retried():

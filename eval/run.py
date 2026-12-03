@@ -20,7 +20,8 @@ costs no quota: the results file (its columns, UTF-8), RAGAS, and the LLM and em
    calls of the research run, read from LangSmith. Only when tracing is on
    (`LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY`); otherwise those columns stay blank.
    LangSmith shows a finished run a few seconds later, and its API can fail for a moment,
-   so it is polled a few times. If it still fails, the system columns stay blank and
+   so it is polled a few times. If it still fails, or the run is still missing or
+   unfinished (its numbers would be partial), the system columns stay blank and
    `system_error` says why; the topic's quality metrics still count.
 
 Each topic's row is appended to the CSV (`eval/results/<version>.csv` by default) as soon
@@ -137,11 +138,13 @@ def langsmith_system_metrics(
     """The research run's system metrics from LangSmith, or None when tracing is off.
 
     Polls until the run is there and finished (`latency_s` set), at most `attempts` times.
-    An API or network error counts as a failed attempt. After the last attempt: what
-    LangSmith has (None if nothing), or SystemMetricsError if that attempt failed too.
+    An API or network error counts as a failed attempt. Only finished runs are returned:
+    an unfinished root run has no latency or cost, zero tokens and partial call counts,
+    which would be averaged as measured values.
 
     Raises:
-        SystemMetricsError: The last attempt failed (the error is its `__cause__`).
+        SystemMetricsError: After the last attempt, the run is missing or unfinished, or
+            that attempt failed (the error is its `__cause__`).
         ConfigError: From settings, at once (no retry).
     """
     settings = settings or get_settings()
@@ -167,8 +170,10 @@ def langsmith_system_metrics(
     else:
         if error is not None:
             raise SystemMetricsError(f"LangSmith: {type(error).__name__}: {error}") from error
+        problem = "research run not finished" if runs else "no research run found"
         logger.warning("eval.run.system_metrics_incomplete thread_id=%s runs=%d", thread_id, len(runs))
-    return _combine(runs) if runs else None
+        raise SystemMetricsError(f"LangSmith: {problem} after {max(attempts, 1)} attempts")
+    return _combine(runs)
 
 
 # --- one topic --------------------------------------------------------------------------------

@@ -360,7 +360,7 @@ uv run python -m eval.run                              # version with-verify -> 
 uv run python -m eval.run --version without-verify     # -> eval/results/without-verify.csv
 ```
 
-For each topic it runs the research graph (no outline approval), computes citation validity, groundedness, coverage, source diversity and structure, adds the report to the knowledge base and asks its chat questions (RAGAS scores and "I don't know" accuracy), then reads latency, tokens and cost from LangSmith. The system columns stay blank unless tracing is on (`LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`); if LangSmith keeps failing (it is polled a few times), they stay blank, `system_error` says why, and the topic's other metrics still count.
+For each topic it runs the research graph (no outline approval), computes citation validity, groundedness, coverage, source diversity and structure, adds the report to the knowledge base and asks its chat questions (RAGAS scores and "I don't know" accuracy), then reads latency, tokens and cost from LangSmith. The system columns stay blank unless tracing is on (`LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`); if LangSmith keeps failing or still shows the run unfinished after a few polls (its numbers would be partial), they stay blank, `system_error` says why, and the topic's other metrics still count.
 
 - **Checked before the first topic**, so a setup problem spends no quota: the results file (same columns, UTF-8), RAGAS, and the LLM and embeddings (a missing key for either stops the run here).
 - One row per topic, appended as soon as the topic is done, so an interrupted run keeps the finished topics. `--out` writes elsewhere, `--test-set` reads another test set.
