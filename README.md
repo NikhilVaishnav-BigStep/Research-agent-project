@@ -17,11 +17,10 @@ uv sync                          # install (Python 3.11+, https://docs.astral.sh
 cp .env.example .env             # then set GROQ_API_KEY (see "Which keys you need")
 uv run pytest                    # optional: the tests run offline, without keys
 
-uv run uvicorn api.main:app      # terminal 1: the API on http://127.0.0.1:8000
-uv run streamlit run ui/app.py   # terminal 2: the UI on http://localhost:8501
+uv run uvicorn api.main:app      # the API and the web UI on http://127.0.0.1:8000
 ```
 
-Open http://localhost:8501, enter a topic on the **Research** page, approve the outline, and open the **Report** page when it's ready.
+Open http://127.0.0.1:8000, enter a topic on the **Research** page, approve the outline, and open the **Report** page when it's ready.
 
 ## Setup
 
@@ -50,7 +49,7 @@ Copy `.env.example` to `.env` and fill it in. Settings are read by `core.config.
 | Knowledge-base embeddings | Nothing: a local model. Or `GOOGLE_API_KEY` with `EMBEDDINGS_PROVIDER=gemini` |
 | Per-source sentiment | Nothing: a local model, run on the CPU |
 | System metrics (latency, tokens, cost) and traces | `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` |
-| UI | Nothing: it only calls the API (`API_URL`) |
+| UI | Nothing: it is served by the API and only calls it |
 
 Free tiers rate-limit often. The LLM SDKs and the search chain retry with backoff (`LLM_MAX_RETRIES`, `SEARCH_MAX_RETRIES`), and the disk cache keeps repeated searches and page reads off your quota.
 
@@ -110,7 +109,6 @@ Free tiers rate-limit often. The LLM SDKs and the search chain retry with backof
 | `LANGSMITH_API_KEY` | – | Required when tracing is on |
 | `LANGSMITH_PROJECT` | `research-pilot` | LangSmith project name |
 | `APP_VERSION` | `v1` | Version tag on every traced run (to compare system versions) |
-| `API_URL` | `http://127.0.0.1:8000` | Where the UI finds the API |
 
 Relative paths are resolved against the project root.
 
@@ -192,22 +190,23 @@ print(report_markdown(state))           # Markdown with numbered citations and r
 
 ## Run the UI
 
-The Streamlit UI calls the API, so start both (two terminals) from the project root:
+The UI is a web page built with HTML, CSS and vanilla JavaScript (`ui/`: no framework, no build step). The API serves it, so there is one thing to start:
 
 ```bash
-uv run uvicorn api.main:app        # API on http://127.0.0.1:8000
-uv run streamlit run ui/app.py     # UI on http://localhost:8501
+uv run uvicorn api.main:app        # then open http://127.0.0.1:8000
 ```
 
-The UI finds the API through `API_URL` and needs no LLM or search keys itself. Run it from the project root so Streamlit reads `.streamlit/config.toml`, which keeps it on **localhost only** and turns off usage statistics. Reports show only sections that passed verification.
+`http://127.0.0.1:8000/` redirects to the page at `/app/`. The page needs no LLM or search keys and no settings of its own: it calls the API on the same address. uvicorn's default `127.0.0.1` bind keeps it on **localhost only** (see [Run the backend](#run-the-backend-api)). Reports show only sections that passed verification. The page remembers the current run, the last change request and the chat per browser tab, so a reload keeps them.
 
 | Page | What it does |
 |---|---|
-| Research | Enter a topic, review the planned outline and approve it, or edit it first (rename, reorder, remove or add sections and subtopics), then follow progress until the report is ready |
-| Report | The report with clickable citations (each number opens its source) and a Markdown download; paste a run ID to open an earlier run. Once it is ready, **Request a change** ("Make section 2 more detailed", "Replace the weak sources in section 3"): only the affected sections are redone, the result is shown and the updated sections are marked "(updated)" |
-| Analysis | Run the analysis of a finished report (or re-show the stored one): overall and per-section sentiment badges with justifications, recommendation cards (takeaways, opportunities, risks, next steps) naming their sections, and per-source sentiment with scores; warns when the report changed since |
+| Research | Enter a topic, review the planned outline and approve it, or edit it first (rename, reorder, remove or add sections and subtopics), then follow progress (steps, a progress bar and each section's status) until the report is ready |
+| Report | The report with clickable citations (each number opens its source), a contents list and a Markdown download; paste a run ID to open an earlier run. Once it is ready, **Request a change** ("Make section 2 more detailed", "Replace the weak sources in section 3"): only the affected sections are redone, the result is shown and the updated sections are marked "updated" |
+| Analysis | Run the analysis of a finished report (or re-show the stored one): overall and per-section sentiment badges with justifications and a distribution bar, recommendation cards (takeaways, opportunities, risks, next steps) naming their sections, and per-source sentiment with score bars; warns when the report changed since |
 | Chat | Add a finished report to the knowledge base, then ask about it: the conversation is kept (follow-ups like "and in 2024?" work), every answer's citations are shown as chips (the report section, plus its sources as links), "I don't know" answers say why, and "New conversation" starts over |
-| Evaluation | Placeholder until T044–T046 (see [Evaluation](#evaluation)) |
+| Evaluation | What the evaluation measures and how to run it (results are CSV files, see [Evaluation](#evaluation)) |
+
+Two read-only routes exist for the page (`api/web.py`): `GET /research/{id}/view` returns the verified report as paragraphs with numbered citations and the reference list, and `GET /research/{id}/report.md` is the Markdown download. The page builds everything with DOM text nodes and is served with a Content-Security-Policy that allows only its own files, so report text, page titles and LLM output are never run as HTML or script.
 
 ## Knowledge base and chatbot
 
@@ -413,11 +412,11 @@ uv run pytest -k tavily                # by keyword
 
 Tests never touch the network or real keys: providers are replaced with fakes. The one test that runs the real embeddings model runs only when bge-small is already in your Hugging Face cache, and then offline. The smoke tests (`tests/test_smoke_research.py`) run the whole research graph with every real node and fake only the LLM and the web.
 
-**End-to-end tests** (`tests/e2e/`) drive the real Streamlit UI in Chromium (Playwright) against the real API server. Only the research agent's nodes are stubs (`tests/e2e/stub_app.py`), so the tests are deterministic, need no keys and make no LLM, search or tracing calls. They cover the outline review and approval flow, progress, the report with linked citations, the Markdown download, opening a run by ID, escaping of user/model text, and every error state (provider error while planning, failed run, run with no verified section, unknown run ID, unreachable API).
+**End-to-end tests** (`tests/e2e/`) drive the real web UI in Chromium (Playwright) against the real API server, which also serves the page. Only the agent nodes and the LLMs are stubs (`tests/e2e/stub_app.py`), so the tests are deterministic, need no keys and make no LLM, search or tracing calls. They cover the outline review, editing and approval, progress, the report with linked citations, the Markdown download, change requests, the analysis page, chat with citations, opening a run by ID, the phone layout, user/model text shown as text (never as HTML), and every error state (provider error while planning, failed run, run with no verified section, unknown run ID, unreachable server).
 
 ```bash
 uv run playwright install chromium     # once
-uv run pytest -m e2e                   # starts the API and UI on free ports, ~20 s
+uv run pytest -m e2e                   # starts the server on a free port, ~25 s
 uv run pytest -m e2e --headed          # watch the browser
 ```
 
@@ -458,7 +457,7 @@ Search with `tools.search.search(query, k)`; it hides which provider answered. P
 | `409 NOT_INGESTED` | Call `POST /kb/<thread_id>/ingest` first |
 | `409 REINGEST_REQUIRED` | You changed the embeddings model: ingest the report again |
 | Chat always says "I don't know" | Nothing scored above `RETRIEVER_MIN_SCORE`; ask about what the report covers, or lower it a little for another embeddings model |
-| UI shows "Cannot reach the API" | Start the API, or check `API_URL` |
+| UI shows "Cannot reach the ResearchPilot server" | The server stopped: start it again with `uv run uvicorn api.main:app` |
 | `pip install` fails on `onnxruntime` | Use Python 3.11–3.14 with pip, or use uv |
 | `uv run pytest -m e2e` can't find a browser | Run `uv run playwright install chromium` once |
 
@@ -472,7 +471,7 @@ Search with `tools.search.search(query, k)`; it hides which provider answered. P
 | `tools/` | Web search (with fallback and cache) and page fetching |
 | `kb/` | Knowledge base: chunking, embeddings, Chroma store, retriever, grounded answers, chat memory |
 | `api/` | FastAPI backend |
-| `ui/` | Streamlit UI |
+| `ui/` | Web UI: HTML, CSS and vanilla JavaScript (no build step), served by the API under `/app/` |
 | `eval/` | Test set, metrics, and the version comparison |
 | `prompts/` | LLM prompts |
 | `tests/` | Offline tests, plus browser end-to-end tests in `tests/e2e/` |

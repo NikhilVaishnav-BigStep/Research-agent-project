@@ -43,7 +43,7 @@ from core.models import Claim, Report, Source
 REFERENCES_HEADING = "References"
 EMPTY_REPORT = "_No sections have been written yet._"
 
-# Characters with inline meaning in CommonMark/GFM (and `$`, which Streamlit renders as math).
+# Characters with inline meaning in CommonMark/GFM (and `$`, which some renderers treat as math).
 _INLINE_SPECIAL = re.compile(r"([\\`*_\[\]<>#|~&$])")
 # Line starts that would turn a paragraph into a list item, heading or rule.
 _LIST_START = re.compile(r"^(\d+)([.)])")

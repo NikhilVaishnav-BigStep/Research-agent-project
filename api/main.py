@@ -1,6 +1,7 @@
 """FastAPI app for ResearchPilot: start a research run, approve its outline, poll it.
 
-Run it locally (one worker, default 127.0.0.1 bind):
+Run it locally (one worker, default 127.0.0.1 bind), then open http://127.0.0.1:8000 for
+the web frontend (ui/, served by api/web.py):
 
     uv run uvicorn api.main:app --reload
 
@@ -47,6 +48,7 @@ from api.errors import (
 )
 from api.kb import ReportKnowledgeBase
 from api.runs import ResearchRuns, RunNotFoundError
+from api.web import install_web
 from api.schemas import (
     AnalysisResponse,
     ChatRequest,
@@ -200,6 +202,7 @@ def create_app(
         """The run's stored analysis; `stale` is true if the report changed since."""
         return get_analyses(request).get(thread_id)
 
+    install_web(app, get_runs)  # report view, Markdown download and the frontend under /app/
     return app
 
 

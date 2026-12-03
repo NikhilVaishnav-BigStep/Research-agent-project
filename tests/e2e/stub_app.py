@@ -19,6 +19,15 @@ keyword embeddings (tests/test_store.py) in a Chroma under `CHROMA_DIR`, chat hi
 match passages by the keywords "sales", "subsidy", "charging" and "bread": "How fast are
 sales growing?" is answered from "Market overview", "Any bread?" matches nothing ("I
 don't know").
+
+Change requests (T020) and the analysis (T030) are real routes on stubs as well:
+
+* `StubRouterLLM` classifies a change request by keyword: "detail"/"expand" ->
+  expand_section, "subtopic" -> add_subtopic ("battery recycling"), "weak"/"replace" ->
+  replace_sources, anything else -> unsupported. "section N" picks the section (default 1).
+  The stub writer then adds a paragraph to (or, for replace_sources, rewrites) the target.
+* The analysis nodes return fixed results: "Market overview" positive, "Charging and
+  risks" negative, overall neutral, one item per recommendation list, and per-source scores.
 """
 
 import html
@@ -29,8 +38,17 @@ from typing import Any
 from langchain_core.runnables import RunnableLambda
 from langgraph.types import Overwrite
 
+from agents.analysis import stubs as analysis_stubs
+from agents.analysis.state import (
+    OverallSentiment,
+    RecommendationItem,
+    Recommendations,
+    SentimentScores,
+)
 from agents.research import stubs
+from agents.research.feedback import ChangeClassification, make_feedback_router
 from agents.research.state import Outline, OutlineSection, ResearchState
+from api.analysis import ReportAnalyses
 from api.kb import ReportKnowledgeBase
 from api.main import create_app
 from api.runs import ResearchRuns
@@ -83,12 +101,18 @@ def writer(state: ResearchState) -> dict[str, Any]:
         raise RuntimeError("stub writer failed")
     if "[slow]" in topic:
         time.sleep(SLOW_SECONDS)
+    change = state.get("pending_change")
     drafted = {}
     for sid, section in state["sections"].items():
         if section.status != SectionStatus.PLANNED:
             continue
         claims = []
-        if "[empty]" not in topic:
+        if change is not None:
+            # A change request (T019): keep the paragraphs the flow keeps, add one that says what changed.
+            kept = list(change.base_claims.get(sid, []))
+            note = Claim(text=f"Updated after the request ({change.change_type}) [S2].", source_ids=["S2"])
+            claims = [*kept, note]
+        elif "[empty]" not in topic:
             if section.title == SECTION_TITLES[0]:
                 claims = [
                     Claim(text="Electric two-wheeler sales grew 40% in 2025 [S1].", source_ids=["S1"]),
@@ -110,7 +134,80 @@ def verify(state: ResearchState) -> dict[str, Any]:
     return {"sections": out} if out else {}
 
 
-NODES = {"planner": planner, "search": search, "reader": stubs.reader, "writer": writer, "verify": verify}
+class StubRouterLLM:
+    """Classifies a change request by keyword (see module docstring)."""
+
+    def with_structured_output(self, schema):
+        def run(messages):
+            text = messages[-1].content
+            request = re.search(r"<request>(.*?)</request>", text, re.DOTALL)
+            instruction = html.unescape(request.group(1) if request else text).lower()
+            number = re.search(r"section (\d+)", instruction)
+            numbers = [int(number.group(1))] if number else [1]
+            if "detail" in instruction or "expand" in instruction:
+                return ChangeClassification(change_type="expand_section", section_numbers=numbers, reason="as asked")
+            if "subtopic" in instruction:
+                return ChangeClassification(
+                    change_type="add_subtopic", section_numbers=numbers, subtopic="battery recycling", reason="as asked"
+                )
+            if "weak" in instruction or "replace" in instruction:
+                return ChangeClassification(change_type="replace_sources", section_numbers=numbers, reason="as asked")
+            return ChangeClassification(change_type="unsupported", reason="Only section changes are supported.")
+
+        return RunnableLambda(run, name="stub_router_llm")
+
+
+NODES = {
+    "planner": planner,
+    "search": search,
+    "reader": stubs.reader,
+    "writer": writer,
+    "verify": verify,
+    "route_feedback": make_feedback_router(StubRouterLLM()),
+}
+
+
+# ----------------------------------------------------------------------------- analysis
+
+
+def sentiment(state) -> dict[str, Any]:
+    update = analysis_stubs.sentiment(state)
+    labels = {"market-overview": ("positive", "Sales grew 40% in 2025."), "charging-and-risks": ("negative", "Chargers remain scarce.")}
+    update["section_sentiments"] = {
+        sid: s.model_copy(update=dict(zip(("label", "justification"), labels.get(sid, ("neutral", "Mixed evidence.")))))
+        for sid, s in update["section_sentiments"].items()
+    }
+    update["overall_sentiment"] = OverallSentiment(label="neutral", justification="Growth is offset by charging gaps.")
+    return update
+
+
+def source_sentiment(state) -> dict[str, Any]:
+    update = analysis_stubs.source_sentiment(state)
+    scores = {
+        "S1": ("positive", SentimentScores(negative=0.1, neutral=0.2, positive=0.7)),
+        "S2": ("negative", SentimentScores(negative=0.6, neutral=0.3, positive=0.1)),
+    }
+    update["source_sentiments"] = {
+        sid: s.model_copy(update={"label": scores[sid][0], "scores": scores[sid][1], "passages": 3}) if sid in scores else s
+        for sid, s in update["source_sentiments"].items()
+    }
+    return update
+
+
+def recommendations(state) -> dict[str, Any]:
+    ids = [s.id for s in state["report"].sections if s.claims]
+    first, last = ids[0], ids[-1]
+    return {
+        "recommendations": Recommendations(
+            takeaways=[RecommendationItem(text="EV sales are growing fast.", section_ids=[first])],
+            opportunities=[RecommendationItem(text="Demand supports new models.", section_ids=[first])],
+            risks=[RecommendationItem(text="Charging gaps may slow adoption.", section_ids=[last])],
+            next_steps=[RecommendationItem(text="Track the charging build-out.", section_ids=[first, last])],
+        )
+    }
+
+
+ANALYSIS_NODES = {"sentiment": sentiment, "source_sentiment": source_sentiment, "recommendations": recommendations}
 
 
 class StubChatLLM:
@@ -136,4 +233,4 @@ runs = ResearchRuns.in_memory(nodes=NODES)
 kb = ReportKnowledgeBase(
     runs, ChatSessions.from_settings(), embeddings=KeywordEmbeddings(), client=get_chroma_client(), llm=StubChatLLM()
 )
-app = create_app(runs, kb)
+app = create_app(runs, kb, ReportAnalyses.in_memory(runs, ANALYSIS_NODES))
