@@ -190,7 +190,8 @@ def test_page_has_no_inline_script_or_style_and_loads_only_its_own_files():
     assert "<style" not in html and " style=" not in html and "onclick=" not in html
     assert "http://" not in html and "https://" not in html
     scripts = [line for line in html.splitlines() if "<script" in line]
-    assert scripts == ['  <script type="module" src="js/app.js"></script>']
+    # theme.js runs in <head> so a saved dark theme never flashes light; app.js is the module.
+    assert scripts == ['  <script src="js/theme.js"></script>', '  <script type="module" src="js/app.js"></script>']
     for script in (WEB_DIR / "js").rglob("*.js"):
         code = script.read_text(encoding="utf-8")
         # Text from the API is only ever set as text.

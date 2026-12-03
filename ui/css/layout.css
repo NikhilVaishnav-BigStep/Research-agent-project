@@ -1,9 +1,21 @@
-/* App shell: sidebar navigation and the page column. */
+/* App shell: sidebar navigation (collapsible) and the page column. */
 
 .shell {
+  --sidebar-w: 248px;
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
   min-height: 100vh;
+  transition: grid-template-columns 200ms ease;
+}
+
+.shell[data-collapsed="true"] {
+  --sidebar-w: 72px;
+}
+
+.topbar,
+.icon-btn.close-btn,
+.scrim {
+  display: none;
 }
 
 .sidebar {
@@ -12,17 +24,28 @@
   height: 100vh;
   display: flex;
   flex-direction: column;
-  gap: 28px;
-  padding: 24px 16px;
+  gap: 24px;
+  padding: 20px 14px;
   background: var(--surface);
   border-right: 1px solid var(--line);
+  overflow: hidden auto;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 40px;
 }
 
 .brand {
   display: flex;
   align-items: center;
   gap: 11px;
-  padding: 0 8px;
+  padding: 0 6px;
+  min-width: 0;
   color: var(--ink);
   text-decoration: none;
 }
@@ -38,12 +61,48 @@
   font-size: 1.16rem;
   font-weight: 600;
   line-height: 1.2;
+  white-space: nowrap;
 }
 
 .brand-tag {
   display: block;
   font-size: 0.76rem;
   color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
+}
+
+.icon-btn:hover {
+  background: var(--surface-soft);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.icon-btn .icon {
+  width: 20px;
+  height: 20px;
+}
+
+.collapse-btn .icon {
+  transition: transform 200ms ease;
+}
+
+.shell[data-collapsed="true"] .collapse-btn .icon {
+  transform: scaleX(-1);
 }
 
 .nav {
@@ -56,11 +115,17 @@
   display: flex;
   align-items: center;
   gap: 11px;
+  width: 100%;
   padding: 9px 12px;
+  border: 0;
   border-radius: var(--radius-small);
+  background: transparent;
   color: var(--ink-soft);
   font-weight: 500;
+  text-align: left;
   text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
   transition: background var(--ease), color var(--ease);
 }
 
@@ -82,6 +147,12 @@
 
 .sidebar-foot {
   margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.run-card {
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-small);
@@ -107,9 +178,44 @@
   word-break: break-all;
 }
 
+/* Collapsed (desktop): an icon rail. Labels stay in the DOM for screen readers. */
+@media (min-width: 861px) {
+  .shell[data-collapsed="true"] .sidebar {
+    padding-inline: 11px;
+  }
+
+  .shell[data-collapsed="true"] .sidebar-head {
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .shell[data-collapsed="true"] .brand {
+    padding: 0;
+  }
+
+  .shell[data-collapsed="true"] .brand-text,
+  .shell[data-collapsed="true"] .run-card {
+    display: none;
+  }
+
+  .shell[data-collapsed="true"] .nav-link {
+    justify-content: center;
+    padding: 10px 0;
+  }
+
+  .shell[data-collapsed="true"] .nav-link > span:not(.icon) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
 .main {
   min-width: 0;
-  padding: 40px 40px 72px;
+  padding: clamp(20px, 4vw, 40px) clamp(16px, 4vw, 40px) 72px;
 }
 
 .main:focus {
@@ -149,53 +255,85 @@
   max-width: 64ch;
 }
 
-/* Tablet and phone: the sidebar becomes a top bar with a scrolling row of links. */
+/* Tablet and phone: the sidebar is a drawer opened from a top bar. */
 @media (max-width: 860px) {
-  .shell {
+  .shell,
+  .shell[data-collapsed="true"] {
+    --sidebar-w: 0px;
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .sidebar {
+  .topbar {
     position: sticky;
-    z-index: 5;
-    height: auto;
-    flex-direction: row;
+    top: 0;
+    z-index: 20;
+    display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 10px 14px;
-    border-right: 0;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--surface);
     border-bottom: 1px solid var(--line);
   }
 
-  .brand {
-    padding: 0;
+  .topbar-brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--ink);
+    font-family: var(--font-serif);
+    font-size: 1.08rem;
+    font-weight: 600;
+    text-decoration: none;
   }
 
-  .brand-tag,
-  .sidebar-foot {
+  .topbar-brand img {
+    border-radius: 7px;
+  }
+
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 40;
+    width: min(300px, 86vw);
+    height: 100dvh;
+    padding: 16px 14px;
+    transform: translateX(-100%);
+    visibility: hidden;
+    box-shadow: none;
+    transition: transform 220ms ease, visibility 0s linear 220ms, background var(--ease);
+  }
+
+  .shell[data-drawer="open"] .sidebar {
+    transform: none;
+    visibility: visible;
+    box-shadow: var(--shadow-raised);
+    transition: transform 220ms ease, visibility 0s, background var(--ease);
+  }
+
+  .icon-btn.collapse-btn {
     display: none;
   }
 
-  .nav {
-    flex-direction: row;
-    flex: 1;
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-    gap: 2px;
+  .icon-btn.close-btn {
+    display: inline-grid;
   }
 
-  .nav::-webkit-scrollbar {
+  .scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    display: block;
+    background: var(--scrim);
+    animation: fade-in 160ms ease;
+  }
+
+  .scrim[hidden] {
     display: none;
-  }
-
-  .nav-link {
-    padding: 8px 10px;
-    white-space: nowrap;
   }
 
   .main {
-    padding: 24px 16px 56px;
+    padding: 22px 16px 56px;
   }
 
   h1 {
@@ -203,25 +341,12 @@
   }
 }
 
-/* Phone: the links get their own row under the brand, so all five fit. */
-@media (max-width: 560px) {
-  .sidebar {
-    flex-wrap: wrap;
-    row-gap: 6px;
-    padding: 10px 12px 6px;
+@media (max-width: 400px) {
+  .main {
+    padding: 18px 12px 48px;
   }
 
-  .nav {
-    flex: 1 0 100%;
-    justify-content: space-between;
-  }
-
-  .nav-link {
-    padding: 7px 8px;
-    font-size: 0.88rem;
-  }
-
-  .nav-link .icon {
-    display: none;
+  h1 {
+    font-size: 1.4rem;
   }
 }

@@ -136,22 +136,22 @@
 
 .step-current .step-dot {
   background: var(--primary);
-  color: #fff;
+  color: var(--on-primary);
 }
 
 .step-failed {
-  border-color: #efc4bd;
+  border-color: var(--negative-line);
   background: var(--negative-soft);
   color: var(--negative);
 }
 
 .step-failed .step-dot {
   background: var(--negative);
-  color: #fff;
+  color: var(--on-primary);
 }
 
 .step-warn {
-  border-color: #efd9a4;
+  border-color: var(--warning-line);
   background: var(--warning-soft);
   color: var(--warning);
 }
@@ -450,7 +450,7 @@
 }
 
 .split-neutral {
-  background: #a3a9b4;
+  background: var(--neutral-bar);
 }
 
 .split-negative {
@@ -677,7 +677,7 @@
   border-radius: 12px;
   border-top-right-radius: 3px;
   background: var(--primary);
-  color: #fff;
+  color: var(--on-primary);
 }
 
 .turn-note {

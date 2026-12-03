@@ -34,6 +34,9 @@ def run_id(page: Page) -> str:
 
 
 def open_page(page: Page, title: str) -> None:
+    menu = page.get_by_role("button", name="Open menu")
+    if menu.is_visible():  # tablet and phone: the sidebar is a drawer
+        menu.click()
     page.get_by_role("navigation", name="Pages").get_by_role("link", name=title, exact=True).click()
     expect(page.get_by_role("heading", name=title, exact=True, level=1)).to_be_visible()
 
@@ -89,6 +92,68 @@ def test_layout_adapts_to_a_phone(page: Page):
     # Nothing is wider than the screen, and the contents list (desktop only) is hidden.
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     expect(page.locator(".toc")).to_be_hidden()
+
+
+def test_sidebar_collapses_to_a_rail_and_the_choice_is_remembered(page: Page):
+    page.set_viewport_size({"width": 1400, "height": 800})
+    page.goto("/")
+    sidebar = page.locator("#sidebar")
+    expect(sidebar).to_have_css("width", "248px")
+    expect(page.get_by_role("button", name="Close menu")).to_be_hidden()  # drawer-only control
+    page.get_by_role("button", name="Collapse sidebar").click()
+    expect(page.get_by_role("button", name="Expand sidebar")).to_have_attribute("aria-expanded", "false")
+    expect(sidebar).to_have_css("width", "72px")
+    expect(page.locator(".brand-name")).to_be_hidden()
+    # Links stay reachable by name (icons only) and still navigate.
+    page.get_by_role("link", name="Chat", exact=True).click()
+    expect(page.get_by_role("heading", name="Chat", level=1)).to_be_visible()
+    page.reload()
+    expect(page.get_by_role("button", name="Expand sidebar")).to_be_visible()
+    page.get_by_role("button", name="Expand sidebar").click()
+    expect(sidebar).to_have_css("width", "248px")
+    expect(page.locator(".brand-name")).to_be_visible()
+
+
+def test_drawer_opens_on_a_phone_and_closes_after_choosing_a_page(page: Page):
+    page.set_viewport_size({"width": 390, "height": 800})
+    page.goto("/")
+    expect(page.locator(".sidebar")).to_be_hidden()
+    expect(page.get_by_role("button", name="Collapse sidebar")).to_be_hidden()
+    page.get_by_role("button", name="Open menu").click()
+    expect(page.get_by_role("navigation", name="Pages")).to_be_visible()
+    expect(page.get_by_role("button", name="Open menu")).to_have_attribute("aria-expanded", "true")
+    page.keyboard.press("Escape")
+    expect(page.locator(".sidebar")).to_be_hidden()
+    page.get_by_role("button", name="Open menu").click()
+    page.locator("#scrim").click(position={"x": 370, "y": 400})
+    expect(page.locator(".sidebar")).to_be_hidden()
+    page.get_by_role("button", name="Open menu").click()
+    page.get_by_role("link", name="Evaluation", exact=True).click()
+    expect(page.get_by_role("heading", name="Evaluation", level=1)).to_be_visible()
+    expect(page.locator(".sidebar")).to_be_hidden()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+
+def test_dark_theme_toggle_applies_and_is_remembered(page: Page):
+    page.goto("/")
+    html = page.locator("html")
+    body = page.locator("body")
+    expect(body).to_have_css("background-color", "rgb(245, 243, 238)")
+    page.get_by_role("button", name="Switch to dark mode").first.click()
+    expect(html).to_have_attribute("data-theme", "dark")
+    expect(body).to_have_css("background-color", "rgb(17, 21, 29)")
+    page.reload()
+    expect(html).to_have_attribute("data-theme", "dark")  # set before first paint by theme.js
+    page.get_by_role("button", name="Switch to light mode").first.click()
+    expect(html).to_have_attribute("data-theme", "light")
+
+
+def test_dark_theme_follows_the_system_until_a_choice_is_made(page: Page):
+    page.emulate_media(color_scheme="dark")
+    page.goto("/")
+    assert page.evaluate("document.documentElement.dataset.theme") is None
+    expect(page.locator("body")).to_have_css("background-color", "rgb(17, 21, 29)")
+    expect(page.get_by_role("button", name="Switch to light mode").first).to_be_visible()
 
 
 # -------------------------------------------------------------------------- happy path

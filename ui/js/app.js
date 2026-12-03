@@ -1,6 +1,7 @@
 // Entry point: sidebar navigation and a small hash router (#/research, #/report, ...).
 
 import { clear, h, icon } from "./dom.js";
+import "./shell.js";
 import { store } from "./store.js";
 import { renderAnalysis } from "./pages/analysis.js";
 import { renderChat } from "./pages/chat.js";
@@ -78,7 +79,12 @@ function showCurrentRun() {
 
 for (const page of PAGES) {
   nav.append(
-    h("a", { class: "nav-link", href: `#/${page.id}`, dataset: { page: page.id } }, icon(page.icon), h("span", {}, page.title)),
+    h(
+      "a",
+      { class: "nav-link", href: `#/${page.id}`, title: page.title, dataset: { page: page.id } },
+      icon(page.icon),
+      h("span", {}, page.title),
+    ),
   );
 }
 

@@ -6,6 +6,8 @@
   <title>ResearchPilot</title>
   <meta name="description" content="ResearchPilot: plan, research and verify a cited report, then analyse it and chat with it.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta name="color-scheme" content="light dark">
+  <script src="js/theme.js"></script>
   <link rel="stylesheet" href="css/base.css">
   <link rel="stylesheet" href="css/layout.css">
   <link rel="stylesheet" href="css/components.css">
@@ -14,23 +16,41 @@
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
 
-  <div class="shell">
-    <aside class="sidebar" aria-label="Main">
-      <a class="brand" href="#/research">
-        <img class="brand-mark" src="favicon.svg" alt="" width="34" height="34">
-        <span>
-          <span class="brand-name">ResearchPilot</span>
-          <span class="brand-tag">Cited research, verified</span>
-        </span>
+  <div class="shell" id="shell">
+    <header class="topbar">
+      <button class="icon-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open menu"></button>
+      <a class="topbar-brand" href="#/research">
+        <img src="favicon.svg" alt="" width="26" height="26">
+        <span>ResearchPilot</span>
       </a>
+      <button class="icon-btn" type="button" data-theme-toggle></button>
+    </header>
+
+    <aside class="sidebar" id="sidebar" aria-label="Main">
+      <div class="sidebar-head">
+        <a class="brand" href="#/research">
+          <img class="brand-mark" src="favicon.svg" alt="" width="34" height="34">
+          <span class="brand-text">
+            <span class="brand-name">ResearchPilot</span>
+            <span class="brand-tag">Cited research, verified</span>
+          </span>
+        </a>
+        <button class="icon-btn collapse-btn" type="button" id="collapse-btn" aria-controls="sidebar"></button>
+        <button class="icon-btn close-btn" type="button" id="close-btn" aria-label="Close menu"></button>
+      </div>
 
       <nav class="nav" id="nav" aria-label="Pages"></nav>
 
-      <div class="sidebar-foot" id="current-run" hidden>
-        <span class="sidebar-foot-label">Current run</span>
-        <code class="sidebar-foot-id" id="current-run-id"></code>
+      <div class="sidebar-foot">
+        <div class="run-card" id="current-run" hidden>
+          <span class="sidebar-foot-label">Current run</span>
+          <code class="sidebar-foot-id" id="current-run-id"></code>
+        </div>
+        <button class="nav-link theme-btn" type="button" data-theme-toggle></button>
       </div>
     </aside>
+
+    <div class="scrim" id="scrim" hidden></div>
 
     <main class="main" id="main" tabindex="-1">
       <noscript>
