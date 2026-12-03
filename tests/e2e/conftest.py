@@ -45,6 +45,7 @@ def clean_env(tmp: Path, **extra: str) -> dict[str, str]:
         ENV_FILE=str(env_file),
         CHAT_DB=str(tmp / "chat.sqlite"),
         CHECKPOINT_DB=str(tmp / "checkpoints.sqlite"),
+        CHROMA_DIR=str(tmp / "chroma"),
         CACHE_ENABLED="false",
         LANGSMITH_TRACING="false",
         PYTHONUNBUFFERED="1",
