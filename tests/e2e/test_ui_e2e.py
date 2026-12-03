@@ -182,7 +182,9 @@ def test_chat_ingest_ask_follow_up_and_new_conversation(page: Page):
 
 
 def test_chat_needs_a_finished_report(page: Page):
-    start_run(page, "Unfinished chat topic")  # waiting for its outline
+    start_run(page, "Unfinished chat topic")
+    # Wait until the outline is planned: only then is the run ID stored for the Chat page.
+    expect(page.get_by_role("button", name="Approve outline and start research")).to_be_visible(timeout=RUN_SECONDS)
     open_page(page, "Chat")
     expect(page.get_by_text("Chat needs a finished report with verified sections")).to_be_visible()
     expect(page.get_by_role("button", name="Add the report to the knowledge base")).to_have_count(0)

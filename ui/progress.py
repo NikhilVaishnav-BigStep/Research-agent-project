@@ -5,6 +5,7 @@
     outcome(run)          # "awaiting_approval" | "running" | "ready" | "empty" | "failed"
     verified_report(run)  # Report with only VERIFIED sections that have claims, or None
     progress(run)         # (0.55, "Researching: 2 of 4 sections verified ...")
+    open_run_id(st.session_state)  # the run the Report and Chat pages start on
 
 Only sections that passed verification (`VERIFIED` with claims, as `compile_report`
 keeps them) count as written: a section verify left `DRAFTED` is unchecked and is
@@ -13,7 +14,8 @@ never shown. A run the API reports as `completed` is only `ready` when it has no
 nothing verified it is `empty`.
 """
 
-from typing import Literal
+from collections.abc import Mapping
+from typing import Any, Literal
 
 from api.schemas import RunResponse
 from core.models import Report, Section, SectionStatus
@@ -22,6 +24,16 @@ Outcome = Literal["awaiting_approval", "running", "ready", "empty", "failed"]
 
 # Where the bar sits once the outline is approved, before any section is verified.
 STARTED = 0.1
+
+
+def open_run_id(state: Mapping[str, Any]) -> str:
+    """The run open on the Report page (`report_thread_id`) while the Research page still
+    follows the run it followed when that one was opened (`report_research_id`); else the
+    Research page's run (`thread_id`). Once a new run is started there, it wins."""
+    research_id = state.get("thread_id", "")
+    if state.get("report_research_id") == research_id and state.get("report_thread_id"):
+        return state["report_thread_id"]
+    return research_id
 
 
 def verified_sections(run: RunResponse) -> list[Section]:

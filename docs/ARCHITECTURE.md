@@ -524,10 +524,10 @@ run at temperature 0 and use fixed rubrics to keep that small.
 ```
 
 * **The UI only talks to the API** (`API_URL`); it runs no agents and needs no keys.
-  Research and Report work today (start a topic, approve the outline, read the cited
-  report); Analysis, Chat and Evaluation are placeholders until their tickets (T030,
-  T037 and the evaluation work), and editing the outline and sending feedback from the
-  UI are T021. The analysis graph has no API route yet (T030).
+  Research, Report and Chat work today (start a topic, approve or edit the outline,
+  read the cited report and request changes (T021), add the report to the knowledge
+  base and chat with it (T037)); Analysis and Evaluation are placeholders until their
+  tickets (T030 and the evaluation work). The analysis graph has no API route yet (T030).
 * **Research runs** (`api/runs.py`): `POST /research` runs the planner and pauses for
   outline approval (202); `POST /research/{id}/outline` approves or edits it and
   resumes the run in the background; `GET /research/{id}` returns the status, outline

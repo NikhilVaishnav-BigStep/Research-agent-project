@@ -10,7 +10,7 @@ from streamlit.testing.v1 import AppTest
 from api.kb import ReportKnowledgeBase
 from api.main import create_app
 from api.runs import ResearchRuns
-from api.schemas import ChatResponse, IngestResponse
+from api.schemas import ChatResponse, ErrorDetail, IngestResponse
 from core.config import PROJECT_ROOT
 from core.models import Source
 from kb.answer import NOT_FOUND, Citation
@@ -19,7 +19,7 @@ from kb.sessions import ChatSessions
 from tests.test_chat import FakeLLM, answered
 from tests.test_kb_api import NODES
 from tests.test_store import KeywordEmbeddings
-from tests.test_ui import SOURCE, run_response
+from tests.test_ui import INTEGRITY, SOURCE, run_response
 from ui import client as ui_client
 from ui.chat_view import answer_markdown, citation_chips, not_found_note
 from ui.client import CHAT_TIMEOUT, INGEST_TIMEOUT, TIMEOUT, ApiError, ResearchClient
@@ -63,8 +63,12 @@ def test_chip_escapes_section_and_source_titles():
     citation = MARKET.model_copy(update={"section_title": "Costs [high] *really*"})
     source = Source(id="S1", url="https://example.com/ev", title="Report](https://evil.example)")
     (chip,) = citation_chips([citation], {"S1": source})
-    assert ":blue-badge[Costs \\[high\\] \\*really\\*]" in chip
-    assert "evil.example)" not in chip.split("](https://example.com/ev)")[1]  # the real URL is the only link target
+    # The whole line, so any change to the escaping fails: "]" in the source title is
+    # escaped, so the link text ends only at the real one and its target is the real URL.
+    assert chip == (
+        "**[1]** :blue-badge[Costs \\[high\\] \\*really\\*] · "
+        "[Report\\](https://evil.example)](https://example.com/ev)"
+    )
 
 
 def test_not_found_notes():
@@ -152,14 +156,17 @@ def test_chat_body_and_timeouts(monkeypatch):
 class FakeClient:
     def __init__(self):
         self.status = "completed"
+        self.written: int | None = None  # verified sections; default 2 when completed, else 0
+        self.error: ErrorDetail | None = None
         self.version = 1
         self.ingested: list[str] = []
         self.asked: list[tuple] = []
         self.replies: list[ChatResponse | ApiError] = []
 
     def get(self, thread_id):
-        written = 2 if self.status == "completed" else 0
-        return run_response(self.status, written=written).model_copy(update={"version": self.version})
+        written = self.written if self.written is not None else (2 if self.status == "completed" else 0)
+        run = run_response(self.status, written=written, error=self.error)
+        return run.model_copy(update={"version": self.version, "thread_id": thread_id})
 
     def ingest(self, thread_id):
         self.ingested.append(thread_id)
@@ -206,6 +213,40 @@ def test_unfinished_run_cannot_be_chatted_with(fake):
     at = open_page()
     assert "Chat needs a finished report" in texts(at)
     assert not at.chat_input
+
+
+RUN_FAILED = ErrorDetail(code="RUN_FAILED", message="The run failed; details are in the server log.")
+
+
+@pytest.mark.parametrize(
+    "status, written, error, kind, message",
+    [
+        ("failed", 0, RUN_FAILED, "error", "The run failed; details are in the server log."),
+        ("completed", 2, INTEGRITY, "error", "report failed citation integrity"),
+        ("completed", 0, None, "warning", "no section passed verification, so there is no report to chat about"),
+    ],
+)
+def test_finished_runs_without_a_report_say_why(fake, status, written, error, kind, message):
+    fake.status, fake.written, fake.error = status, written, error
+    at = open_page()
+    assert message in " ".join(e.value for e in getattr(at, kind))
+    assert "Follow the run on the Research page" not in texts(at)  # it isn't still running
+    assert not at.chat_input
+
+
+@pytest.mark.parametrize(
+    "session, expected",
+    [
+        # A newer run was started on the Research page after run-A was opened on Report.
+        ({"thread_id": "run-B", "report_thread_id": "run-A", "report_research_id": "run-A"}, "run-B"),
+        # Run-A was opened on Report while Research still followed run-B: Report's run.
+        ({"thread_id": "run-B", "report_thread_id": "run-A", "report_research_id": "run-B"}, "run-A"),
+        ({"thread_id": "run-B"}, "run-B"),
+    ],
+)
+def test_chat_opens_the_same_run_as_the_report_page(fake, session, expected):
+    at = open_page(**session)
+    assert at.text_input[0].value == expected
 
 
 def test_ingest_button_adds_the_report(fake):
@@ -256,16 +297,37 @@ def test_question_text_is_escaped(fake):
     assert "\\*\\*bold\\*\\* \\<b\\>tag\\</b\\>" in texts(at)
 
 
-def test_answering_marks_the_report_as_added(fake):
+def test_answer_without_an_ingest_here_leaves_the_version_unknown(fake):
+    # e.g. after a browser reload: some version is in the knowledge base, but which one
+    # isn't known, so it must not be taken for the current one.
     at = open_page()
-    ask(at, "How fast are sales growing?")  # ingested elsewhere: the chat works
-    assert "before asking" not in texts(at)
+    ask(at, "How fast are sales growing?")
+    shown = texts(at)
+    assert "before asking" not in shown
+    assert "the version is unknown. If the report changed since, add it again" in shown
+    assert at.button(key="ingest").label == "Add the report again"
+
+    at.button(key="ingest").click().run()  # added from here: now the version is known
+    assert "the version is unknown" not in texts(at)
+    fake.version = 2
+    at.run()
+    assert "The report has changed since it was added" in texts(at)
+
+
+def test_not_ingested_after_an_ingest_here_asks_to_add_it(fake):
+    # e.g. the API restarted with an empty knowledge base after the report was added
+    at = open_page()
+    at.button(key="ingest").click().run()
+    fake.replies = [ApiError("api message", 409, "NOT_INGESTED")]
+    ask(at, "How fast are sales growing?")
+    assert "doesn't hold this report. Add it with the button above" in " ".join(w.value for w in at.warning)
+    assert at.button(key="ingest").label == "Add the report to the knowledge base"
 
 
 @pytest.mark.parametrize(
     "code, message",
     [
-        ("NOT_INGESTED", "Add the report to the knowledge base first"),
+        ("NOT_INGESTED", "The knowledge base doesn't hold this report"),
         ("REINGEST_REQUIRED", "built with another embeddings model"),
     ],
 )

@@ -1,13 +1,16 @@
 """Chat page (T037): add a finished report to the knowledge base and ask about it, with
 the conversation kept and every answer's citations shown as section/source chips.
 
-The run is the one open on the Report page (`report_thread_id`) or followed on the
-Research page (`thread_id`); paste another ID to chat about an earlier run. This page
-reads those keys but never writes them. Per run, `session_state["chats"][thread_id]`
-keeps the API's `session_id` (so follow-ups like "and in 2024?" are understood), the
-turns shown so far, and the report version last added to the knowledge base here (to
-suggest adding it again after the report changed). Answers are the API's plain text,
-escaped; "I don't know" answers say why.
+The run is picked like on the Report page (`ui.progress.open_run_id`): the run open
+there, unless a newer run was started on the Research page since; paste another ID to
+chat about an earlier run. This page reads those keys but never writes them. Per run,
+`session_state["chats"][thread_id]` keeps the API's `session_id` (so follow-ups like
+"and in 2024?" are understood), the turns shown so far, and the report version this page
+last added to the knowledge base (to suggest adding it again after the report changed).
+The API doesn't say which version the knowledge base holds, so when a question is
+answered without an ingest from this page (e.g. after a reload) the version is
+`UNKNOWN`, never assumed current. Answers are the API's plain text, escaped; "I don't
+know" answers say why.
 """
 
 import streamlit as st
@@ -16,7 +19,9 @@ from api.schemas import ChatResponse
 from core.markdown import escape_markdown
 from ui import client as api
 from ui.chat_view import answer_markdown, citation_chips, not_found_note
-from ui.progress import outcome
+from ui.progress import open_run_id, outcome
+
+UNKNOWN = "unknown"  # ingested, but not from this page: the version is not known
 
 st.title("Chat")
 
@@ -24,7 +29,7 @@ client = api.get_client()
 
 thread_id = st.text_input(
     "Run ID",
-    value=st.session_state.get("report_thread_id") or st.session_state.get("thread_id", ""),
+    value=open_run_id(st.session_state),
     help="Filled in from the Report or Research page. Paste an ID to chat about an earlier run.",
 ).strip()
 if not thread_id:
@@ -39,7 +44,14 @@ try:
 except api.ApiError as exc:
     st.error(str(exc))
     st.stop()
-if outcome(run) != "ready" or run.report is None:
+state = outcome(run)
+if state == "failed":
+    st.error(run.error.message if run.error else "The run failed, so there is no report to chat about.")
+    st.stop()
+if state == "empty":
+    st.warning("The run finished, but no section passed verification, so there is no report to chat about.")
+    st.stop()
+if state != "ready" or run.report is None:
     st.info("Chat needs a finished report with verified sections. Follow the run on the Research page.")
     st.stop()
 
@@ -47,12 +59,18 @@ chats = st.session_state.setdefault("chats", {})
 chat = chats.setdefault(thread_id, {"session_id": None, "turns": [], "ingested_version": None})
 
 # --- knowledge base
-if chat["ingested_version"] is None:
+ingested = chat["ingested_version"]
+if ingested is None:
     st.info("Add the report to the knowledge base before asking (once per report version).")
-elif chat["ingested_version"] != run.version:
+elif ingested == UNKNOWN:
+    st.info(
+        "The knowledge base already holds this report, but it wasn't added from this page, so the "
+        "version is unknown. If the report changed since, add it again so answers use the latest version."
+    )
+elif ingested != run.version:
     st.warning("The report has changed since it was added. Add it again so answers use the latest version.")
-ingest_label = "Add the report to the knowledge base" if chat["ingested_version"] is None else "Add the report again"
-if st.button(ingest_label, key="ingest", type="primary" if chat["ingested_version"] != run.version else "secondary"):
+ingest_label = "Add the report to the knowledge base" if ingested is None else "Add the report again"
+if st.button(ingest_label, key="ingest", type="primary" if ingested != run.version else "secondary"):
     with st.spinner(
         "Adding the report: its verified sections are chunked and embedded "
         "(the first time also downloads the embeddings model)..."
@@ -63,10 +81,11 @@ if st.button(ingest_label, key="ingest", type="primary" if chat["ingested_versio
             st.error(str(exc))
         else:
             chat["ingested_version"] = run.version
-            chat["notice"] = f"Added {result.sections} sections ({result.chunks} passages) to the knowledge base."
+            chat["notice"] = ("success", f"Added {result.sections} sections ({result.chunks} passages) to the knowledge base.")
             st.rerun()
-if notice := chat.pop("notice", None):  # shown once, after the rerun that follows an ingest
-    st.success(notice)
+if notice := chat.pop("notice", None):  # shown once, after the rerun that set it
+    kind, message = notice
+    getattr(st, kind)(message)
 
 if chat["turns"] and st.button("New conversation", key="new_chat"):
     chat["session_id"], chat["turns"] = None, []
@@ -94,9 +113,19 @@ if question and question.strip():
             reply = client.chat(thread_id, question, chat["session_id"])
         except api.ApiError as exc:
             if exc.code == "NOT_INGESTED":
-                st.warning("Add the report to the knowledge base first (button above), then ask again.")
+                # Whatever this page added is gone (e.g. the API's knowledge base was reset):
+                # rerun so the button and hint say "add", not "add again".
+                chat["ingested_version"] = None
+                chat["notice"] = (
+                    "warning",
+                    "The knowledge base doesn't hold this report. Add it with the button above, then ask again.",
+                )
+                st.rerun()
             elif exc.code == "REINGEST_REQUIRED":
-                st.warning("The knowledge base was built with another embeddings model. Add the report again.")
+                st.warning(
+                    "The knowledge base was built with another embeddings model. "
+                    "Add the report again with the button above, then ask again."
+                )
             elif exc.code == "SESSION_CONFLICT":
                 chat["session_id"] = None
                 st.warning("That conversation belonged to another report, so a new one was started. Ask again.")
@@ -105,6 +134,6 @@ if question and question.strip():
         else:
             chat["session_id"] = reply.session_id
             chat["turns"].append(reply.model_dump(mode="json"))
-            if chat["ingested_version"] is None:  # it answered, so the report is in the knowledge base
-                chat["ingested_version"] = run.version
+            if chat["ingested_version"] is None:  # it answered, so some version is in the knowledge base
+                chat["ingested_version"] = UNKNOWN
             st.rerun()
