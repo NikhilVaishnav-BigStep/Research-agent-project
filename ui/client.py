@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 
 from agents.research.state import OutlineSection
 from api.schemas import (
+    AnalysisResponse,
     ChatResponse,
     DecisionResponse,
     ErrorResponse,
@@ -40,6 +41,9 @@ CHAT_TIMEOUT = httpx.Timeout(10.0, read=300.0)
 # A change request waits until the affected sections are searched, read, written and
 # verified again (T020), which can take several minutes.
 FEEDBACK_TIMEOUT = httpx.Timeout(10.0, read=900.0)
+# An analysis makes several LLM calls and runs the local sentiment model (the first run
+# also downloads it), so it can take minutes too (T030).
+ANALYSIS_TIMEOUT = httpx.Timeout(10.0, read=900.0)
 UNEXPECTED_RESPONSE = "The API sent a response the UI does not understand. Is API_URL pointing at the ResearchPilot API?"
 
 M = TypeVar("M", bound=BaseModel)
@@ -142,6 +146,19 @@ class ResearchClient:
             body["section_id"] = section_id
         path = f"/research/{_quote(thread_id)}/feedback"
         return self._request(FeedbackResponse, "POST", path, json=body, timeout=FEEDBACK_TIMEOUT)
+
+    def analyse(self, thread_id: str) -> AnalysisResponse:
+        """Analyse the completed run's report (replacing an earlier analysis); waits until done."""
+        return self._request(AnalysisResponse, "POST", f"/analysis/{_quote(thread_id)}", timeout=ANALYSIS_TIMEOUT)
+
+    def get_analysis(self, thread_id: str) -> AnalysisResponse | None:
+        """The run's stored analysis, or None if it hasn't been analysed yet."""
+        try:
+            return self._request(AnalysisResponse, "GET", f"/analysis/{_quote(thread_id)}")
+        except ApiError as exc:
+            if exc.code == "NOT_ANALYSED":
+                return None
+            raise
 
 
 def get_client() -> ResearchClient:

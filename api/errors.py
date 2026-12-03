@@ -9,13 +9,14 @@ Every non-2xx response has this body (`fields` only for 422):
 | Status | `code`                  | When |
 |--------|-------------------------|------|
 | 404    | `NOT_FOUND`             | Unknown `thread_id` or route |
+| 404    | `NOT_ANALYSED`          | `GET /analysis/{id}` for a run that hasn't been analysed yet (`POST /analysis/{id}` first) |
 | 405    | `METHOD_NOT_ALLOWED`    | Wrong HTTP method for the route |
-| 409    | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one; ingesting a run that hasn't completed or has no verified section; feedback for a run that isn't completed (or is already executing) |
+| 409    | `RUN_CONFLICT`          | Outline decision for a run that is not waiting for one; ingesting or analysing a run that hasn't completed or has no verified section; feedback for a run that isn't completed (or is already executing); analysing a run that is already being analysed |
 | 409    | `NOT_INGESTED`          | Chat about a run whose report isn't in the knowledge base yet (`POST /kb/{id}/ingest` first) |
 | 409    | `REINGEST_REQUIRED`     | The report's knowledge base was built with another embeddings model |
 | 409    | `SESSION_CONFLICT`      | The chat `session_id` belongs to another report |
 | 422    | `VALIDATION_ERROR`      | Invalid body or path; `fields` says where |
-| 429    | `TOO_MANY_RUNS`         | `MAX_ACTIVE_RUNS` runs are executing |
+| 429    | `TOO_MANY_RUNS`         | `MAX_ACTIVE_RUNS` runs (or `MAX_ACTIVE_ANALYSES` analyses) are executing |
 | 500    | `INTERNAL_ERROR`        | A bug; the traceback is in the server log |
 | 502    | `PLANNER_ERROR`         | The LLM never returned a usable outline |
 | 502    | `ANSWER_ERROR`          | The chat LLM never returned a usable answer |
@@ -27,8 +28,9 @@ Every non-2xx response has this body (`fields` only for 422):
 
 Provider errors are classified while a run starts (`POST /research`, the planner), while
 a change request runs (`POST /research/{id}/feedback`, which also rolls the run back to
-its previous report), and in the knowledge-base routes (`POST /kb/{id}/ingest`:
-embeddings; `POST /chat/{id}`: LLM and embeddings). Research nodes after the planner
+its previous report), in the knowledge-base routes (`POST /kb/{id}/ingest`:
+embeddings; `POST /chat/{id}`: LLM and embeddings) and while an analysis runs
+(`POST /analysis/{id}`, which keeps the previous analysis on failure). Research nodes after the planner
 run in the background: a failure there ends the run with `RunResponse.error`
 `RUN_FAILED`, whatever the cause.
 
@@ -49,6 +51,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from agents.research.planner import PlannerError
+from api.analysis import AnalysisNotFoundError
 from api.runs import (
     ProviderAuthError,
     ProviderError,
@@ -79,6 +82,7 @@ REINGEST_REQUIRED = (
 )
 SESSION_CONFLICT = "This chat session belongs to another report. Omit session_id to start a new session."
 ANSWER_ERROR = "The LLM did not return a usable answer. Try again."
+NOT_ANALYSED = "This run hasn't been analysed yet. Run the analysis with POST /analysis/{thread_id}."
 
 # Retry-After when the provider gave none: free-tier LLM limits are per minute.
 DEFAULT_RETRY_AFTER_SECONDS = 60
@@ -100,6 +104,8 @@ GET_ERRORS = error_responses(404, 422, 500)  # GET /research/{id}
 INGEST_ERRORS = error_responses(404, 409, 422, 500, 502, 503)  # POST /kb/{id}/ingest
 CHAT_ERRORS = error_responses(404, 409, 422, 500, 502, 503)  # POST /chat/{id}
 FEEDBACK_ERRORS = error_responses(404, 409, 422, 429, 500, 502, 503)  # POST /research/{id}/feedback
+ANALYSE_ERRORS = error_responses(404, 409, 422, 429, 500, 502, 503)  # POST /analysis/{id}
+ANALYSIS_GET_ERRORS = error_responses(404, 422, 500)  # GET /analysis/{id}
 
 
 def error_response(
@@ -136,6 +142,10 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(RunNotFoundError)
     async def _not_found(request: Request, exc: RunNotFoundError) -> JSONResponse:
         return error_response(404, "NOT_FOUND", NOT_FOUND)
+
+    @app.exception_handler(AnalysisNotFoundError)
+    async def _not_analysed(request: Request, exc: AnalysisNotFoundError) -> JSONResponse:
+        return error_response(404, "NOT_ANALYSED", NOT_ANALYSED)
 
     @app.exception_handler(RunConflictError)
     async def _conflict(request: Request, exc: RunConflictError) -> JSONResponse:

@@ -31,6 +31,12 @@ dev = [
     "pytest>=9.2.0",
     "pytest-playwright>=0.10.0",
 ]
+# Chatbot metrics (eval/chatbot_metrics.py) only: `uv sync --group eval`. Kept out of the
+# main dependencies because ragas pulls scikit-network, which has wheels only up to
+# CPython 3.13 and needs a C toolchain to build on newer Pythons.
+eval = [
+    "ragas>=0.4.4",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
