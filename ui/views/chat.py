@@ -7,9 +7,10 @@ chat about an earlier run. This page reads those keys but never writes them. Per
 `session_state["chats"][thread_id]` keeps the API's `session_id` (so follow-ups like
 "and in 2024?" are understood), the turns shown so far, and the report version this page
 last added to the knowledge base (to suggest adding it again after the report changed).
-The API doesn't say which version the knowledge base holds, so when a question is
-answered without an ingest from this page (e.g. after a reload) the version is
-`UNKNOWN`, never assumed current. Answers are the API's plain text, escaped; "I don't
+The API doesn't say which version the knowledge base holds, and a reload clears
+`session_state`, so when a question is answered with no ingest recorded in this browser
+session (most often: added here, then the page was reloaded) the version is `UNKNOWN`,
+never assumed current. Answers are the API's plain text, escaped; "I don't
 know" answers say why.
 """
 
@@ -21,7 +22,7 @@ from ui import client as api
 from ui.chat_view import answer_markdown, citation_chips, not_found_note
 from ui.progress import open_run_id, outcome
 
-UNKNOWN = "unknown"  # ingested, but not from this page: the version is not known
+UNKNOWN = "unknown"  # some version is ingested, but none was recorded in this session (e.g. after a reload)
 
 st.title("Chat")
 
@@ -64,8 +65,9 @@ if ingested is None:
     st.info("Add the report to the knowledge base before asking (once per report version).")
 elif ingested == UNKNOWN:
     st.info(
-        "The knowledge base already holds this report, but it wasn't added from this page, so the "
-        "version is unknown. If the report changed since, add it again so answers use the latest version."
+        "The knowledge base holds a version of this report, but this page can't tell which one "
+        "(it forgets after a reload). If the report changed since it was added, add it again so "
+        "answers use the latest version."
     )
 elif ingested != run.version:
     st.warning("The report has changed since it was added. Add it again so answers use the latest version.")

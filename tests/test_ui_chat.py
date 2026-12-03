@@ -297,21 +297,34 @@ def test_question_text_is_escaped(fake):
     assert "\\*\\*bold\\*\\* \\<b\\>tag\\</b\\>" in texts(at)
 
 
+UNKNOWN_NOTE = "this page can't tell which one (it forgets after a reload)"
+
+
 def test_answer_without_an_ingest_here_leaves_the_version_unknown(fake):
-    # e.g. after a browser reload: some version is in the knowledge base, but which one
-    # isn't known, so it must not be taken for the current one.
+    # Some version is in the knowledge base, but which one isn't known, so it must not
+    # be taken for the current one.
     at = open_page()
     ask(at, "How fast are sales growing?")
     shown = texts(at)
     assert "before asking" not in shown
-    assert "the version is unknown. If the report changed since, add it again" in shown
+    assert UNKNOWN_NOTE in shown
+    assert "wasn't added from this page" not in shown  # it may well have been, before a reload
     assert at.button(key="ingest").label == "Add the report again"
 
     at.button(key="ingest").click().run()  # added from here: now the version is known
-    assert "the version is unknown" not in texts(at)
+    assert UNKNOWN_NOTE not in texts(at)
     fake.version = 2
     at.run()
     assert "The report has changed since it was added" in texts(at)
+
+
+def test_reload_after_adding_the_report_says_the_version_is_unknown(fake):
+    # The reviewer's case: add on this page, reload (session_state is cleared), ask.
+    at = open_page()
+    at.button(key="ingest").click().run()
+    reloaded = open_page()  # a fresh session, like a browser reload
+    ask(reloaded, "How fast are sales growing?")
+    assert fake.ingested == ["t-1"] and UNKNOWN_NOTE in texts(reloaded)
 
 
 def test_not_ingested_after_an_ingest_here_asks_to_add_it(fake):
