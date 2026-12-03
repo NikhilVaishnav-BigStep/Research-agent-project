@@ -1,9 +1,0 @@
-# Streamlit settings, read when `streamlit run` is started from the project root.
-
-[server]
-# Localhost only: the UI drives the API, which has no authentication and spends
-# the owner's LLM/search quota, so it must not be reachable from the network.
-address = "127.0.0.1"
-
-[browser]
-gatherUsageStats = false
