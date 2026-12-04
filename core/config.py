@@ -138,12 +138,6 @@ class Settings(BaseSettings):
     # System version tagged on every run, so runs can be compared in LangSmith (e.g. v1 vs v2).
     app_version: str = Field(default="v1", min_length=1)
 
-    # --- Streamlit UI ---
-    api_url: str = Field(
-        default="http://127.0.0.1:8000",
-        pattern=r"^https?://\S+$",
-        description="Base URL of the ResearchPilot API (api/main.py) that the UI calls.",
-    )
 
     @field_validator("low_trust_domains", mode="before")
     @classmethod

@@ -22,7 +22,7 @@ Contents: [System overview](#system-overview) ·
 ## System overview
 
 ```
-  Streamlit UI (ui/) ──HTTP──▶ FastAPI (api/)
+  Web UI (ui/) ──HTTP──▶ FastAPI (api/)
                                     │
                  ┌──────────────────┴───────────────────┐
                  │ /research/...                        │ /kb/{id}/ingest, /chat/{id}
@@ -525,16 +525,24 @@ run at temperature 0 and use fixed rubrics to keep that small.
 ## API and UI
 
 ```
-  Streamlit UI (ui/app.py)  ──HTTP──▶  FastAPI (api/main.py)  ──▶  research graph, kb
-  pages: Research, Report,             runs: api/runs.py (ResearchRuns)
-  Analysis, Chat, Evaluation           kb + chat: api/kb.py (ReportKnowledgeBase)
+  Web UI (ui/index.html)  ──HTTP──▶  FastAPI (api/main.py)  ──▶  research graph, kb
+  pages: Research, Report,           runs: api/runs.py (ResearchRuns)
+  Analysis, Chat, Evaluation         kb + chat: api/kb.py (ReportKnowledgeBase)
+  HTML, CSS, vanilla JS              page + report view: api/web.py
 ```
 
-* **The UI only talks to the API** (`API_URL`); it runs no agents and needs no keys.
+* **The UI only talks to the API**; it runs no agents and needs no keys. It is a static
+  page (HTML, CSS and vanilla JavaScript, no framework or build step) that the API
+  serves under `/app/` (`api/web.py`), so the whole application is one process on one
+  origin: no CORS and no API URL setting. `GET /research/{id}/view` gives the page the
+  verified report as paragraphs with numbered citations (numbered in Python, by the
+  rule `render_markdown` uses, so the page and the Markdown download always agree). The
+  page builds everything with DOM text nodes and is served with a Content-Security-Policy
+  that allows only its own files, so report text and LLM output are never run as HTML.
   Research, Report, Analysis and Chat work today (start a topic, approve or edit the
   outline, read the cited report and request changes (T021), run the analysis through
   `POST /analysis/{id}` (T030), add the report to the knowledge base and chat with it
-  (T037)); Evaluation is a placeholder until the evaluation work.
+  (T037)); Evaluation explains the metrics and how to run them (results are CSV files).
 * **Research runs** (`api/runs.py`): `POST /research` runs the planner and pauses for
   outline approval (202); `POST /research/{id}/outline` approves or edits it and
   resumes the run in the background; `GET /research/{id}` returns the status, outline

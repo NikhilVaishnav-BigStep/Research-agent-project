@@ -1,11 +1,12 @@
-"""End-to-end fixtures: the stub API (uvicorn) and the Streamlit UI as real servers.
+"""End-to-end fixtures: the stub server (uvicorn), which serves both the API and the web
+frontend (ui/, mounted by api/web.py).
 
 Run with `uv run pytest -m e2e` (once: `uv run playwright install chromium`). The
 default `uv run pytest` skips these tests (`-m "not e2e"` in pyproject.toml).
 
-Both servers run in subprocesses with a clean environment: no provider keys, no
-`.env` (ENV_FILE points at an empty file), LangSmith tracing off, the disk cache off
-and chat history in a temp file, so nothing leaves the machine.
+The server runs in a subprocess with a clean environment: no provider keys, no `.env`
+(ENV_FILE points at an empty file), LangSmith tracing off, the disk cache off and chat
+history and the knowledge base in temp files, so nothing leaves the machine.
 """
 
 import os
@@ -87,19 +88,6 @@ def stop(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-def start_ui(tmp: Path, api_url: str, name: str) -> tuple[subprocess.Popen, str]:
-    port = free_port()
-    cmd = [
-        sys.executable, "-m", "streamlit", "run", "ui/app.py",
-        "--server.port", str(port),
-        "--server.headless", "true",
-        "--browser.gatherUsageStats", "false",
-    ]  # fmt: skip
-    url = f"http://127.0.0.1:{port}"
-    proc = start(cmd, clean_env(tmp, API_URL=api_url), f"{url}/_stcore/health", tmp / f"{name}.log")
-    return proc, url
-
-
 @pytest.fixture(scope="session")
 def e2e_tmp(tmp_path_factory) -> Path:
     return tmp_path_factory.mktemp("e2e")
@@ -107,7 +95,7 @@ def e2e_tmp(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="session")
 def api_url(e2e_tmp: Path) -> Iterator[str]:
-    """The stub API (tests/e2e/stub_app.py) on a free port."""
+    """The stub server (tests/e2e/stub_app.py) on a free port: API and frontend."""
     port = free_port()
     cmd = [sys.executable, "-m", "uvicorn", "tests.e2e.stub_app:app", "--port", str(port), "--log-level", "warning"]
     url = f"http://127.0.0.1:{port}"
@@ -117,22 +105,7 @@ def api_url(e2e_tmp: Path) -> Iterator[str]:
 
 
 @pytest.fixture(scope="session")
-def ui_url(e2e_tmp: Path, api_url: str) -> Iterator[str]:
-    """The Streamlit UI, talking to the stub API."""
-    proc, url = start_ui(e2e_tmp, api_url, "ui")
-    yield url
-    stop(proc)
-
-
-@pytest.fixture(scope="session")
-def ui_without_api_url(e2e_tmp: Path) -> Iterator[str]:
-    """A second UI whose API_URL points at a port nothing listens on."""
-    proc, url = start_ui(e2e_tmp, f"http://127.0.0.1:{free_port()}", "ui-no-api")
-    yield url
-    stop(proc)
-
-
-@pytest.fixture(scope="session")
-def base_url(ui_url: str) -> str:
-    """pytest-playwright's base URL: `page.goto("/")` opens the UI."""
-    return ui_url
+def base_url(api_url: str) -> str:
+    """pytest-playwright's base URL. The API serves the frontend itself (api/web.py), so
+    `page.goto("/")` opens the page."""
+    return api_url

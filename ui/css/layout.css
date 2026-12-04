@@ -1,0 +1,352 @@
+/* App shell: sidebar navigation (collapsible) and the page column. */
+
+.shell {
+  --sidebar-w: 248px;
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  min-height: 100vh;
+  transition: grid-template-columns 200ms ease;
+}
+
+.shell[data-collapsed="true"] {
+  --sidebar-w: 72px;
+}
+
+.topbar,
+.icon-btn.close-btn,
+.scrim {
+  display: none;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding: 20px 14px;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  overflow: hidden auto;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 40px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 6px;
+  min-width: 0;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.brand-mark {
+  border-radius: 9px;
+  flex: none;
+}
+
+.brand-name {
+  display: block;
+  font-family: var(--font-serif);
+  font-size: 1.16rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.brand-tag {
+  display: block;
+  font-size: 0.76rem;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
+}
+
+.icon-btn:hover {
+  background: var(--surface-soft);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.icon-btn .icon {
+  width: 20px;
+  height: 20px;
+}
+
+.collapse-btn .icon {
+  transition: transform 200ms ease;
+}
+
+.shell[data-collapsed="true"] .collapse-btn .icon {
+  transform: scaleX(-1);
+}
+
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.nav-link {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--ink-soft);
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease);
+}
+
+.nav-link .icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+.nav-link:hover {
+  background: var(--surface-soft);
+  color: var(--ink);
+}
+
+.nav-link[aria-current="page"] {
+  background: var(--primary-soft);
+  color: var(--primary-dark);
+}
+
+.sidebar-foot {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.run-card {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--surface-soft);
+}
+
+.sidebar-foot-label {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  margin-bottom: 4px;
+}
+
+.sidebar-foot-id {
+  display: block;
+  background: none;
+  padding: 0;
+  font-size: 0.74rem;
+  color: var(--ink-soft);
+  word-break: break-all;
+}
+
+/* Collapsed (desktop): an icon rail. Labels stay in the DOM for screen readers. */
+@media (min-width: 861px) {
+  .shell[data-collapsed="true"] .sidebar {
+    padding-inline: 11px;
+  }
+
+  .shell[data-collapsed="true"] .sidebar-head {
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .shell[data-collapsed="true"] .brand {
+    padding: 0;
+  }
+
+  .shell[data-collapsed="true"] .brand-text,
+  .shell[data-collapsed="true"] .run-card {
+    display: none;
+  }
+
+  .shell[data-collapsed="true"] .nav-link {
+    justify-content: center;
+    padding: 10px 0;
+  }
+
+  .shell[data-collapsed="true"] .nav-link > span:not(.icon) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+.main {
+  min-width: 0;
+  padding: clamp(20px, 4vw, 40px) clamp(16px, 4vw, 40px) 72px;
+}
+
+.main:focus {
+  outline: none;
+}
+
+.page {
+  max-width: 920px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  animation: fade-in 220ms ease;
+}
+
+.page-wide {
+  max-width: 1080px;
+}
+
+.page-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 4px;
+}
+
+.page-eyebrow {
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.page-lead {
+  color: var(--ink-soft);
+  max-width: 64ch;
+}
+
+/* Tablet and phone: the sidebar is a drawer opened from a top bar. */
+@media (max-width: 860px) {
+  .shell,
+  .shell[data-collapsed="true"] {
+    --sidebar-w: 0px;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .topbar-brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--ink);
+    font-family: var(--font-serif);
+    font-size: 1.08rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .topbar-brand img {
+    border-radius: 7px;
+  }
+
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 40;
+    width: min(300px, 86vw);
+    height: 100dvh;
+    padding: 16px 14px;
+    transform: translateX(-100%);
+    visibility: hidden;
+    box-shadow: none;
+    transition: transform 220ms ease, visibility 0s linear 220ms, background var(--ease);
+  }
+
+  .shell[data-drawer="open"] .sidebar {
+    transform: none;
+    visibility: visible;
+    box-shadow: var(--shadow-raised);
+    transition: transform 220ms ease, visibility 0s, background var(--ease);
+  }
+
+  .icon-btn.collapse-btn {
+    display: none;
+  }
+
+  .icon-btn.close-btn {
+    display: inline-grid;
+  }
+
+  .scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    display: block;
+    background: var(--scrim);
+    animation: fade-in 160ms ease;
+  }
+
+  .scrim[hidden] {
+    display: none;
+  }
+
+  .main {
+    padding: 22px 16px 56px;
+  }
+
+  h1 {
+    font-size: 1.55rem;
+  }
+}
+
+@media (max-width: 400px) {
+  .main {
+    padding: 18px 12px 48px;
+  }
+
+  h1 {
+    font-size: 1.4rem;
+  }
+}
