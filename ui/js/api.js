@@ -97,6 +97,9 @@ export const api = {
     }
   },
 
+  /** Evaluation results found in eval/results/ (the runner writes them; nothing is run here). */
+  getEvaluation: () => request("GET", "/evaluation"),
+
   /** Put the completed run's verified report into the knowledge base. */
   ingest: (threadId) => request("POST", `/kb/${seg(threadId)}/ingest`),
 

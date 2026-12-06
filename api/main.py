@@ -30,6 +30,7 @@ In tests, build the app with injected runs instead of the module-level `app`:
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, Request, Response
 
@@ -46,6 +47,7 @@ from api.errors import (
     START_ERRORS,
     install_error_handlers,
 )
+from api.evaluation import RESULTS_DIR, install_evaluation
 from api.kb import ReportKnowledgeBase
 from api.runs import ResearchRuns, RunNotFoundError
 from api.web import install_web
@@ -67,9 +69,11 @@ def create_app(
     runs: ResearchRuns | None = None,
     kb: ReportKnowledgeBase | None = None,
     analyses: ReportAnalyses | None = None,
+    results_dir: Path | None = None,
 ) -> FastAPI:
     """Build the API around `runs`, `kb` and `analyses`, or open SQLite-backed ones at
-    startup when not given.
+    startup when not given. `results_dir` is where the Evaluation page reads the eval
+    runner's CSV files from (default: eval/results/).
 
     POST routes are sync `def`, so blocking LLM calls run in FastAPI's threadpool. GET and
     /health are `async`: they only read state, so polling never waits on that pool.
@@ -202,6 +206,7 @@ def create_app(
         """The run's stored analysis; `stale` is true if the report changed since."""
         return get_analyses(request).get(thread_id)
 
+    install_evaluation(app, results_dir or RESULTS_DIR)  # read-only view of eval/results/ for the Evaluation page
     install_web(app, get_runs)  # report view, Markdown download and the frontend under /app/
     return app
 

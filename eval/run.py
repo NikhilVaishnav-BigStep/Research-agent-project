@@ -388,6 +388,28 @@ def _disable_cache() -> None:
     _default_cache.cache_clear()
 
 
+def write_comparison_report(results_dir: Path | None = None) -> Path | None:
+    """Write `comparison.md` (shown on the Evaluation page) once both versions have results.
+
+    Best effort, so a missing or unreadable file never fails an evaluation run: returns the
+    report's path, or None when it was not written."""
+    from eval.compare import compare_files, render_markdown
+    from eval.versions import WITHOUT_VERIFY
+
+    results_dir = results_dir or RESULTS_DIR
+    a, b = results_dir / f"{WITH_VERIFY}.csv", results_dir / f"{WITHOUT_VERIFY}.csv"
+    if not (a.is_file() and b.is_file()):
+        return None
+    try:
+        comparison = compare_files(a, b, label_a="with verify", label_b="without verify")
+        report = results_dir / "comparison.md"
+        report.write_text(render_markdown(comparison, title="with verify vs without verify"), encoding="utf-8")
+    except (OSError, ValueError, csv.Error, UnicodeDecodeError):
+        return None
+    print(f"report: {report}")
+    return report
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m eval.run",
@@ -406,6 +428,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     if not args.use_cache:
         _disable_cache()
+    if get_settings().llm_fallback:
+        print(
+            "warning: LLM_FALLBACK is on, so a topic may be generated or judged by either provider. "
+            "That mixes the provider effect into a with/without-verify comparison; use LLM_FALLBACK=false "
+            "for the final comparison runs.",
+            file=sys.stderr,
+        )
     out = args.out or results_path(args.version)
     try:
         _require_ragas()
@@ -414,6 +443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     failed = [r["topic_id"] for r in rows if r["status"] != "ok"]
+    write_comparison_report()
     print(f"results: {out} ({len(rows) - len(failed)} of {len(rows)} topics ok)")
     if failed:
         print(f"failed: {', '.join(failed)} (see the error column)", file=sys.stderr)

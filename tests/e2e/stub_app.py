@@ -31,8 +31,10 @@ Change requests (T020) and the analysis (T030) are real routes on stubs as well:
 """
 
 import html
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from langchain_core.runnables import RunnableLambda
@@ -233,4 +235,10 @@ runs = ResearchRuns.in_memory(nodes=NODES)
 kb = ReportKnowledgeBase(
     runs, ChatSessions.from_settings(), embeddings=KeywordEmbeddings(), client=get_chroma_client(), llm=StubChatLLM()
 )
-app = create_app(runs, kb, ReportAnalyses.in_memory(runs, ANALYSIS_NODES))
+# The Evaluation page reads CSV files from here; the e2e tests write fixture results into it.
+app = create_app(
+    runs,
+    kb,
+    ReportAnalyses.in_memory(runs, ANALYSIS_NODES),
+    results_dir=Path(os.environ["EVAL_RESULTS_DIR"]) if "EVAL_RESULTS_DIR" in os.environ else None,
+)

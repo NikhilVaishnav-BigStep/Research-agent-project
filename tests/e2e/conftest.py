@@ -99,9 +99,23 @@ def api_url(e2e_tmp: Path) -> Iterator[str]:
     port = free_port()
     cmd = [sys.executable, "-m", "uvicorn", "tests.e2e.stub_app:app", "--port", str(port), "--log-level", "warning"]
     url = f"http://127.0.0.1:{port}"
-    proc = start(cmd, clean_env(e2e_tmp), f"{url}/health", e2e_tmp / "api.log")
+    results = e2e_tmp / "eval-results"
+    results.mkdir(exist_ok=True)
+    env = clean_env(e2e_tmp, EVAL_RESULTS_DIR=str(results))
+    proc = start(cmd, env, f"{url}/health", e2e_tmp / "api.log")
     yield url
     stop(proc)
+
+
+@pytest.fixture
+def eval_results(e2e_tmp: Path, api_url: str) -> Iterator[Path]:
+    """The folder the stub server's Evaluation page reads; emptied before and after a test."""
+    folder = e2e_tmp / "eval-results"
+    for f in folder.iterdir():
+        f.unlink()
+    yield folder
+    for f in folder.iterdir():
+        f.unlink()
 
 
 @pytest.fixture(scope="session")

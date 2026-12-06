@@ -18,6 +18,7 @@ def settings():
         groq_model="groq-model",
         google_api_key="google-test-key",
         gemini_model="gemini-model",
+        llm_fallback=False,  # these tests are about one provider; fallback has its own tests at the end
     )
 
 
@@ -218,3 +219,170 @@ def test_gemini_makes_max_retries_plus_one_calls(settings, gemini_sleeps, max_re
         llm.invoke("hello")
     assert len(calls) == max_retries + 1
     assert len(gemini_sleeps) == max_retries
+
+
+class _ProviderError(Exception):
+    """A provider failure (carries an HTTP status, like the SDKs' API errors)."""
+
+    status_code = 429
+
+
+# --- automatic fallback (LLM_FALLBACK) ---------------------------------------------------------
+
+
+class _Model:
+    def __init__(self, result=None, error=None):
+        self.result, self.error, self.calls = result, error, 0
+
+    def invoke(self, *args, **kwargs):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.result
+
+    def with_structured_output(self, schema):
+        from langchain_core.runnables import RunnableLambda
+
+        return RunnableLambda(lambda _: self.invoke())
+
+
+def test_fallback_wraps_both_providers_when_both_keys_are_set(settings):
+    from core.llm import FALLBACK_PRIMARY_RETRIES, FallbackLLM
+
+    llm = get_llm(settings=settings.model_copy(update={"llm_fallback": True}))
+    assert isinstance(llm, FallbackLLM)
+    assert isinstance(llm.primary, ChatGroq) and isinstance(llm.fallback, ChatGoogleGenerativeAI)
+    assert llm.primary.max_retries == FALLBACK_PRIMARY_RETRIES  # gives up fast so the backup takes over
+
+
+def test_no_fallback_without_the_other_key(settings):
+    only_groq = settings.model_copy(update={"llm_fallback": True, "google_api_key": None})
+    assert isinstance(get_llm(settings=only_groq), ChatGroq)
+
+
+def test_invoke_falls_back_when_the_main_provider_fails():
+    from core.llm import FallbackLLM
+
+    main, backup = _Model(error=_ProviderError("429 quota")), _Model(result="from backup")
+    assert FallbackLLM(main, backup, ("groq", "gemini")).invoke("hi") == "from backup"
+    assert (main.calls, backup.calls) == (1, 1)
+
+
+def test_structured_output_falls_back_when_the_main_provider_fails():
+    from core.llm import FallbackLLM
+
+    main, backup = _Model(error=_ProviderError("503")), _Model(result="from backup")
+    assert FallbackLLM(main, backup, ("gemini", "groq")).with_structured_output(dict).invoke("hi") == "from backup"
+
+
+def test_backup_is_not_used_when_the_main_provider_works():
+    from core.llm import FallbackLLM
+
+    main, backup = _Model(result="main"), _Model(result="backup")
+    assert FallbackLLM(main, backup, ("groq", "gemini")).invoke("hi") == "main"
+    assert backup.calls == 0
+
+
+# --- fallback: provider errors only, async and RAGAS paths, both fail, explicit model -----------
+
+
+class _Chat:
+    """Stands in for a chat model: every call method raises `error` or returns `result`."""
+
+    def __init__(self, result="ok", error=None):
+        self.result, self.error, self.calls, self.temperature = result, error, [], 0
+
+    def _go(self, method):
+        self.calls.append(method)
+        if self.error:
+            raise self.error
+        return self.result
+
+    def invoke(self, *a, **k):
+        return self._go("invoke")
+
+    async def ainvoke(self, *a, **k):
+        return self._go("ainvoke")
+
+    def generate_prompt(self, *a, **k):
+        return self._go("generate_prompt")
+
+    async def agenerate_prompt(self, *a, **k):
+        return self._go("agenerate_prompt")
+
+    def bind_tools(self, tools):
+        from langchain_core.runnables import RunnableLambda
+
+        return RunnableLambda(lambda _: self._go("bind_tools"))
+
+    def with_structured_output(self, schema):
+        from langchain_core.runnables import RunnableLambda
+
+        return RunnableLambda(lambda _: self._go("structured"))
+
+
+def _fallback(main, backup):
+    from core.llm import FallbackLLM
+
+    return FallbackLLM(main, backup, ("groq", "gemini"))
+
+
+def test_ragas_calls_generate_prompt_and_fall_back_when_the_main_model_fails():
+    import asyncio
+
+    main, backup = _Chat(error=_ProviderError("429")), _Chat(result="from backup")
+    llm = _fallback(main, backup)
+    assert llm.generate_prompt([]) == "from backup"
+    assert asyncio.run(llm.agenerate_prompt([])) == "from backup"
+    assert asyncio.run(llm.ainvoke("x")) == "from backup"
+    assert llm.fallbacks == 3 and main.calls == ["generate_prompt", "agenerate_prompt", "ainvoke"]
+
+
+def test_bind_tools_and_structured_output_fall_back_sync_and_async():
+    import asyncio
+
+    main, backup = _Chat(error=_ProviderError("429")), _Chat(result="from backup")
+    llm = _fallback(main, backup)
+    assert llm.bind_tools([]).invoke("x") == "from backup"
+    assert asyncio.run(llm.with_structured_output(dict).ainvoke("x")) == "from backup"
+
+
+def test_a_bug_or_parse_error_is_raised_and_the_backup_is_not_called():
+    main, backup = _Chat(error=ValueError("bad output")), _Chat()
+    llm = _fallback(main, backup)
+    with pytest.raises(ValueError):
+        llm.invoke("x")
+    with pytest.raises(ValueError):
+        llm.with_structured_output(dict).invoke("x")
+    assert backup.calls == [] and llm.fallbacks == 0
+
+
+def test_both_providers_failing_raises_the_backup_error_with_the_main_one_attached():
+    main, backup = _Chat(error=_ProviderError("main down")), _Chat(error=RuntimeError("never used"))
+    backup.error = type("BackupError", (Exception,), {"status_code": 503})("backup down")
+    llm = _fallback(main, backup)
+    with pytest.raises(Exception, match="backup down") as info:
+        llm.invoke("x")
+    assert isinstance(info.value.__cause__, _ProviderError)
+
+
+def test_logs_carry_the_error_type_and_status_not_the_message(caplog):
+    llm = _fallback(_Chat(error=_ProviderError("secret prompt text")), _Chat())
+    with caplog.at_level("WARNING", logger="core.llm"):
+        llm.invoke("x")
+    assert "_ProviderError 429" in caplog.text and "secret prompt text" not in caplog.text
+
+
+def test_attributes_are_read_from_the_main_model_and_written_to_both():
+    main, backup = _Chat(), _Chat()
+    llm = _fallback(main, backup)
+    assert llm.temperature == 0
+    llm.temperature = 0.7
+    assert main.temperature == backup.temperature == 0.7
+
+
+def test_explicit_model_skips_the_fallback(settings):
+    from core.llm import FallbackLLM
+
+    llm = get_llm("groq", model="custom", settings=settings.model_copy(update={"llm_fallback": True}))
+    assert not isinstance(llm, FallbackLLM)
