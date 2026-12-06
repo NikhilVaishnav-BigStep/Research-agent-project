@@ -46,6 +46,7 @@ from api.errors import (
     START_ERRORS,
     install_error_handlers,
 )
+from api.evaluation import install_evaluation
 from api.kb import ReportKnowledgeBase
 from api.runs import ResearchRuns, RunNotFoundError
 from api.web import install_web
@@ -202,6 +203,7 @@ def create_app(
         """The run's stored analysis; `stale` is true if the report changed since."""
         return get_analyses(request).get(thread_id)
 
+    install_evaluation(app)  # read-only view of eval/results/ for the Evaluation page
     install_web(app, get_runs)  # report view, Markdown download and the frontend under /app/
     return app
 

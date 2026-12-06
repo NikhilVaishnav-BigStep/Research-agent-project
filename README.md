@@ -62,6 +62,7 @@ Free tiers rate-limit often. The LLM SDKs and the search chain retry with backof
 | `LLM_PROVIDER` | `groq` | Chat model provider: `groq` or `gemini` |
 | `LLM_TEMPERATURE` | `0` | Sampling temperature (0–2) |
 | `LLM_MAX_RETRIES` | `5` | Retries per LLM call on 429/5xx/timeouts, with exponential backoff (0–10) |
+| `LLM_FALLBACK` | `false` | When the main LLM provider still fails after its retries, retry on the other one (Groq ↔ Gemini) if its API key is set; `true` turns it on |
 | `GROQ_API_KEY` | – | Required when using Groq |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` | Groq model name (must support tool calling for structured output) |
 | `GOOGLE_API_KEY` | – | Required when using Gemini (chat or embeddings) |

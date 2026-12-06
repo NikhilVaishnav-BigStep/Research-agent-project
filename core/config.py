@@ -51,6 +51,12 @@ class Settings(BaseSettings):
         description="Retries per LLM call on 429/5xx/timeouts; the provider SDK backs off exponentially.",
     )
 
+    llm_fallback: bool = Field(
+        default=False,
+        description="When the main provider still fails after its retries (quota, outage), "
+        "retry the call on the other provider, if its API key is set. Off by default; LLM_FALLBACK=true turns it on.",
+    )
+
     # --- Groq ---
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-120b"  # Groq retired its Llama 3.3 chat model

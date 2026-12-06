@@ -454,7 +454,11 @@ def _ragas_evaluate(samples: list[dict[str, Any]], names: Sequence[str], *, llm,
     from (when `run_config` allows RAGAS retries) costs no score and isn't raised."""
     _require_ragas()
     from ragas import EvaluationDataset, SingleTurnSample, evaluate
+    from ragas.llms import LangchainLLMWrapper
 
+    # evaluate() wraps only real chat models; core.llm's FallbackLLM would reach RAGAS raw and
+    # fail inside LangChain (every score NaN), so wrap explicitly.
+    llm = LangchainLLMWrapper(llm)
     dataset = EvaluationDataset(samples=[SingleTurnSample(**sample) for sample in samples])
     llm_errors = _LLMErrors()
     embedding_errors = embeddings.errors if isinstance(embeddings, SymmetricEmbeddings) else []

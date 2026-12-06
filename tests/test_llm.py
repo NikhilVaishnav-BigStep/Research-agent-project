@@ -18,6 +18,7 @@ def settings():
         groq_model="groq-model",
         google_api_key="google-test-key",
         gemini_model="gemini-model",
+        llm_fallback=False,  # these tests are about one provider; fallback has its own tests at the end
     )
 
 
@@ -218,3 +219,59 @@ def test_gemini_makes_max_retries_plus_one_calls(settings, gemini_sleeps, max_re
         llm.invoke("hello")
     assert len(calls) == max_retries + 1
     assert len(gemini_sleeps) == max_retries
+
+
+# --- automatic fallback (LLM_FALLBACK) ---------------------------------------------------------
+
+
+class _Model:
+    def __init__(self, result=None, error=None):
+        self.result, self.error, self.calls = result, error, 0
+
+    def invoke(self, *args, **kwargs):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.result
+
+    def with_structured_output(self, schema):
+        from langchain_core.runnables import RunnableLambda
+
+        return RunnableLambda(lambda _: self.invoke())
+
+
+def test_fallback_wraps_both_providers_when_both_keys_are_set(settings):
+    from core.llm import FALLBACK_PRIMARY_RETRIES, FallbackLLM
+
+    llm = get_llm(settings=settings.model_copy(update={"llm_fallback": True}))
+    assert isinstance(llm, FallbackLLM)
+    assert isinstance(llm.primary, ChatGroq) and isinstance(llm.fallback, ChatGoogleGenerativeAI)
+    assert llm.primary.max_retries == FALLBACK_PRIMARY_RETRIES  # gives up fast so the backup takes over
+
+
+def test_no_fallback_without_the_other_key(settings):
+    only_groq = settings.model_copy(update={"llm_fallback": True, "google_api_key": None})
+    assert isinstance(get_llm(settings=only_groq), ChatGroq)
+
+
+def test_invoke_falls_back_when_the_main_provider_fails():
+    from core.llm import FallbackLLM
+
+    main, backup = _Model(error=RuntimeError("429 quota")), _Model(result="from backup")
+    assert FallbackLLM(main, backup, ("groq", "gemini")).invoke("hi") == "from backup"
+    assert (main.calls, backup.calls) == (1, 1)
+
+
+def test_structured_output_falls_back_when_the_main_provider_fails():
+    from core.llm import FallbackLLM
+
+    main, backup = _Model(error=RuntimeError("503")), _Model(result="from backup")
+    assert FallbackLLM(main, backup, ("gemini", "groq")).with_structured_output(dict).invoke("hi") == "from backup"
+
+
+def test_backup_is_not_used_when_the_main_provider_works():
+    from core.llm import FallbackLLM
+
+    main, backup = _Model(result="main"), _Model(result="backup")
+    assert FallbackLLM(main, backup, ("groq", "gemini")).invoke("hi") == "main"
+    assert backup.calls == 0
