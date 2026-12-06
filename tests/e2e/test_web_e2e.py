@@ -599,3 +599,73 @@ def test_live_api_health_and_error_format(api_url: str):
     assert invalid.status_code == 422 and body["code"] == "VALIDATION_ERROR" and body["fields"]
 
     assert httpx.get(f"{api_url}/openapi.json").json()["info"]["title"] == "ResearchPilot API"
+
+
+# ------------------------------------------------------------------------------ evaluation page
+
+
+def write_eval_csv(folder, name: str, rows: list[dict[str, str]]) -> None:
+    import csv
+
+    from eval.run import COLUMNS
+
+    with (folder / f"{name}.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({"status": "ok", "error": "", **row})
+
+
+def test_evaluation_page_without_results_says_how_to_run_it(page: Page, eval_results):
+    page.goto("/")
+    open_page(page, "Evaluation")
+    expect(page.get_by_text("No evaluation results yet")).to_be_visible()
+    expect(page.get_by_text("uv run python -m eval.run").first).to_be_visible()
+
+
+def test_evaluation_page_shows_results_comparison_and_failed_topics(page: Page, eval_results):
+    write_eval_csv(
+        eval_results,
+        "with-verify",
+        [
+            {"topic_id": "t1", "topic": "Solar storage", "groundedness": "0.9", "coverage": "0.8"},
+            {"topic_id": "t2", "topic": "Grid batteries", "groundedness": "0.7", "coverage": "0.6"},
+            {"topic_id": "t3", "topic": "Broken topic", "status": "error", "error": "RateLimitError: 429 quota used up"},
+        ],
+    )
+    write_eval_csv(
+        eval_results,
+        "without-verify",
+        [
+            {"topic_id": "t1", "topic": "Solar storage", "groundedness": "0.5", "coverage": "0.8"},
+            {"topic_id": "t2", "topic": "Grid batteries", "groundedness": "0.4", "coverage": "0.6"},
+        ],
+    )
+    (eval_results / "comparison.md").write_text("# with verify vs without verify\n\nSaved report text.", encoding="utf-8")
+
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.goto("/")
+    open_page(page, "Evaluation")
+    expect(page.get_by_text("No evaluation results yet")).to_have_count(0)
+
+    expect(page.get_by_text("Solar storage").first).to_be_visible()  # per-topic rows
+    expect(page.get_by_text("Grid batteries").first).to_be_visible()
+    expect(page.get_by_text("Broken topic")).to_be_visible()  # a failed topic is shown, not hidden
+    expect(page.get_by_text("RateLimitError: 429 quota used up")).to_be_visible()
+    expect(page.locator(".chip", has_text="failed").first).to_be_visible()
+
+    expect(page.get_by_text("With verify vs without verify").first).to_be_visible()  # the comparison
+    expect(page.get_by_text("Means over the 2 topics both versions completed.")).to_be_visible()
+    expect(page.get_by_text("Saved report text.")).to_be_visible()
+    assert errors == []
+
+
+def test_evaluation_page_refresh_picks_up_new_results(page: Page, eval_results):
+    page.goto("/")
+    open_page(page, "Evaluation")
+    expect(page.get_by_text("No evaluation results yet")).to_be_visible()
+
+    write_eval_csv(eval_results, "with-verify", [{"topic_id": "t1", "topic": "Fresh topic", "groundedness": "0.9"}])
+    page.get_by_role("button", name="Refresh").click()
+    expect(page.get_by_text("Fresh topic")).to_be_visible()

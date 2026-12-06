@@ -23,6 +23,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from langchain_core.exceptions import ModelError
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from core.config import ConfigError, LLMProvider, Settings, get_settings
@@ -69,30 +70,88 @@ _BUILDERS: dict[str, Callable[..., BaseChatModel]] = {
 }
 
 
+def _is_provider_error(exc: BaseException) -> bool:
+    """True for a failure of the provider (quota, outage, rejected request, network), not a bug
+    in our code or an output-parsing error: only those are worth a second provider."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (ModelError, OSError)) or isinstance(getattr(exc, "status_code", None), int):
+            return True
+        if isinstance(getattr(exc, "code", None), int):  # google-genai errors
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _status(exc: BaseException) -> str:
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    return f"{type(exc).__name__} {code}" if isinstance(code, int) else type(exc).__name__
+
+
 class FallbackLLM:
     """A chat model that retries a failed call on a second model.
 
-    Covers what the code uses: `invoke`, `with_structured_output` and `bind_tools`; any
-    other attribute is read from the main model. The second model is tried when the main
-    one raises after its own retries (quota used up, 5xx outage, rejected request); if it
-    fails too, its error is raised.
+    Covers `invoke`/`ainvoke`, `generate_prompt`/`agenerate_prompt` (what RAGAS calls),
+    `with_structured_output` and `bind_tools`; any other attribute is read from the main
+    model, and attributes set on this object (e.g. `temperature`) are set on both models.
+    The second model is tried only when the main one raises a provider error after its own
+    retries (quota used up, 5xx outage, rejected request, network); bugs and parsing errors
+    are raised as they are. If the second model fails too, its error is raised with the
+    main one attached. Logs carry the error type and status code only, never the message
+    (provider errors can echo parts of the request).
     """
+
+    _OWN = ("primary", "fallback", "names", "fallbacks")
 
     def __init__(self, primary: BaseChatModel, fallback: BaseChatModel, names: tuple[str, str]):
         self.primary, self.fallback, self.names = primary, fallback, names
+        self.fallbacks = 0  # how many calls were handed to the second provider
 
-    def _log(self, exc: BaseException) -> None:
-        logger.warning(
-            "LLM provider %s failed (%s: %s); falling back to %s",
-            self.names[0], type(exc).__name__, str(exc)[:150], self.names[1],
-        )
+    def _handed_over(self, exc: BaseException) -> None:
+        self.fallbacks += 1
+        logger.warning("LLM provider %s failed (%s); falling back to %s", self.names[0], _status(exc), self.names[1])
+
+    def _backup_failed(self, backup_exc: BaseException) -> None:
+        logger.warning("LLM fallback %s failed too (%s)", self.names[1], _status(backup_exc))
+
+    def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return getattr(self.primary, method)(*args, **kwargs)
+        except Exception as exc:
+            if not _is_provider_error(exc):
+                raise
+            self._handed_over(exc)
+            try:
+                return getattr(self.fallback, method)(*args, **kwargs)
+            except Exception as backup_exc:
+                self._backup_failed(backup_exc)
+                raise backup_exc from exc  # the backup's error, with the main one attached
+
+    async def _acall(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await getattr(self.primary, method)(*args, **kwargs)
+        except Exception as exc:
+            if not _is_provider_error(exc):
+                raise
+            self._handed_over(exc)
+            try:
+                return await getattr(self.fallback, method)(*args, **kwargs)
+            except Exception as backup_exc:
+                self._backup_failed(backup_exc)
+                raise backup_exc from exc
 
     def invoke(self, *args: Any, **kwargs: Any) -> Any:
-        try:
-            return self.primary.invoke(*args, **kwargs)
-        except Exception as exc:  # any provider failure hands over
-            self._log(exc)
-            return self.fallback.invoke(*args, **kwargs)
+        return self._call("invoke", *args, **kwargs)
+
+    async def ainvoke(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._acall("ainvoke", *args, **kwargs)
+
+    def generate_prompt(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("generate_prompt", *args, **kwargs)
+
+    async def agenerate_prompt(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._acall("agenerate_prompt", *args, **kwargs)
 
     def _with_fallback(self, method: str, *args: Any, **kwargs: Any) -> Any:
         from langchain_core.runnables import RunnableLambda
@@ -103,18 +162,30 @@ class FallbackLLM:
         def run(value: Any, config: Any = None) -> Any:
             try:
                 return main.invoke(value, config)
-            except Exception as exc:  # any provider failure hands over
-                self._log(exc)
+            except Exception as exc:
+                if not _is_provider_error(exc):
+                    raise
+                self._handed_over(exc)
                 try:
                     return backup.invoke(value, config)
                 except Exception as backup_exc:
-                    logger.warning(
-                        "LLM fallback %s failed too (%s: %s)",
-                        self.names[1], type(backup_exc).__name__, str(backup_exc)[:300],
-                    )
-                    raise backup_exc from exc  # the backup's error, with the main one attached
+                    self._backup_failed(backup_exc)
+                    raise backup_exc from exc
 
-        return RunnableLambda(run)
+        async def arun(value: Any, config: Any = None) -> Any:
+            try:
+                return await main.ainvoke(value, config)
+            except Exception as exc:
+                if not _is_provider_error(exc):
+                    raise
+                self._handed_over(exc)
+                try:
+                    return await backup.ainvoke(value, config)
+                except Exception as backup_exc:
+                    self._backup_failed(backup_exc)
+                    raise backup_exc from exc
+
+        return RunnableLambda(run, afunc=arun)  # invoke, ainvoke, and batch/stream through them
 
     def with_structured_output(self, *args: Any, **kwargs: Any) -> Any:
         return self._with_fallback("with_structured_output", *args, **kwargs)
@@ -124,6 +195,13 @@ class FallbackLLM:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.primary, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:  # e.g. RAGAS sets `temperature` / `n` on the model it wraps
+            setattr(self.primary, name, value)
+            setattr(self.fallback, name, value)
 
 
 def _build(
@@ -144,8 +222,13 @@ def get_llm(
     temperature: float | None = None,
     settings: Settings | None = None,
     **kwargs: Any,
-) -> BaseChatModel:
+) -> "BaseChatModel | FallbackLLM":
     """Return a LangChain chat model for `provider` (default: `LLM_PROVIDER` from config).
+
+    With `LLM_FALLBACK=true` and the other provider's key set this is a `FallbackLLM`, which is
+    not a `BaseChatModel`: it has `invoke`/`ainvoke`, `generate_prompt`/`agenerate_prompt`,
+    `with_structured_output` and `bind_tools`, but `prompt | llm` and `isinstance` checks
+    behave differently. Use `with_structured_output(...)` first when chaining.
 
     Args:
         provider: "groq" or "gemini". Defaults to `settings.llm_provider`.

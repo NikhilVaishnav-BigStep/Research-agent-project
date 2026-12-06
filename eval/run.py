@@ -428,6 +428,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     if not args.use_cache:
         _disable_cache()
+    if get_settings().llm_fallback:
+        print(
+            "warning: LLM_FALLBACK is on, so a topic may be generated or judged by either provider. "
+            "That mixes the provider effect into a with/without-verify comparison; use LLM_FALLBACK=false "
+            "for the final comparison runs.",
+            file=sys.stderr,
+        )
     out = args.out or results_path(args.version)
     try:
         _require_ragas()
