@@ -136,6 +136,7 @@ export function renderChat(root, context) {
           variant: "ghost",
           iconName: "plus",
           onclick: () => {
+            archive(chat);
             chat.sessionId = null;
             chat.turns = [];
             store.save();
@@ -237,6 +238,21 @@ export function renderChat(root, context) {
     add(body, 
       card({ title: "Conversation", iconName: "chat", actions: newChat, className: "chat-card" }, turns, messages, form),
     );
+    if (chat.history.length) {
+      add(body, historyCard(chat, (index) => {
+        // Reopen an earlier conversation; the one on screen is kept in the history.
+        const [picked] = chat.history.splice(index, 1);
+        archive(chat);
+        chat.sessionId = picked.sessionId;
+        chat.turns = picked.turns;
+        store.save();
+        show(threadId, run);
+      }, (index) => {
+        chat.history.splice(index, 1);
+        store.save();
+        show(threadId, run);
+      }));
+    }
     if (chat.turns.length) turns.lastElementChild.scrollIntoView({ block: "nearest" });
     input.focus({ preventScroll: true });
   }
@@ -245,6 +261,42 @@ export function renderChat(root, context) {
 }
 
 // ---------------------------------------------------------------------- pieces
+
+/** Move the conversation on screen (if it has any questions) to the top of the history. */
+function archive(chat) {
+  if (!chat.turns.length) return;
+  chat.history.unshift({ sessionId: chat.sessionId, turns: chat.turns, at: Date.now() });
+}
+
+/** Earlier conversations about this report: reopen one to read it or carry on, or delete it. */
+function historyCard(chat, onOpen, onDelete) {
+  const items = chat.history.map((past, index) => {
+    const first = past.turns[0].question;
+    const when = new Date(past.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    return h(
+      "li",
+      { class: "history-item" },
+      h(
+        "button",
+        { type: "button", class: "history-open", onclick: () => onOpen(index), title: "Reopen this conversation" },
+        h("span", { class: "history-title" }, first),
+        h("span", { class: "history-meta faint" }, `${past.turns.length} question${past.turns.length === 1 ? "" : "s"} · ${when}`),
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "icon-btn",
+          title: "Delete this conversation",
+          "aria-label": "Delete this conversation",
+          onclick: () => onDelete(index),
+        },
+        icon("close"),
+      ),
+    );
+  });
+  return card({ title: "Previous conversations", iconName: "chat", className: "card-slim" }, h("ul", { class: "history-list" }, items));
+}
 
 function bubble(role, ...content) {
   return h(

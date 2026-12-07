@@ -4,7 +4,7 @@ import { api } from "../api.js";
 import { add, clear, fill, h, icon } from "../dom.js";
 import { editRows, editedSections } from "../outline.js";
 import { outcome, progress, sectionStatuses, sectionsDone } from "../run.js";
-import { store } from "../store.js";
+import { store, trackRun, trackedRuns, untrackRun } from "../store.js";
 import { alertBox, button, card, collapsible, field, notes, pageHead, progressBar, withBusy } from "../ui.js";
 
 const POLL_MS = 2000; // how often a running run is re-checked
@@ -21,7 +21,7 @@ const STATUS_LABELS = { planned: "Planned", drafted: "Drafted", verified: "Verif
 
 export function renderResearch(root, context) {
   const messages = h("div", { class: "stack" });
-  const runArea = h("div", { class: "stack" });
+  const runsArea = h("div", { class: "stack runs-list" }); // one panel per run, all kept live
 
   const topicInput = h("input", {
     type: "text",
@@ -48,7 +48,9 @@ export function renderResearch(root, context) {
           const started = await withBusy(planButton, "Planning the outline…", () => api.start(topic));
           if (!context.alive) return;
           store.set("threadId", started.thread_id);
-          await loadRun();
+          trackRun(started.thread_id, topic);
+          topicInput.value = "";
+          mountRun(started.thread_id, { first: true });
         } catch (error) {
           if (context.alive) add(messages, alertBox("error", error.message));
         }
@@ -67,50 +69,76 @@ export function renderResearch(root, context) {
     ),
     card({ className: "card-accent" }, form),
     messages,
-    runArea,
+    runsArea,
   );
 
-  // ------------------------------------------------------------------ the run
+  // ------------------------------------------------------------------ the runs
 
-  async function loadRun() {
-    const threadId = store.get("threadId", "");
-    if (!threadId) {
-      fill(runArea, howItWorks());
-      return;
-    }
+  /** Add a panel for one run; it polls and updates on its own, so runs go in parallel. */
+  function mountRun(threadId, { first = false } = {}) {
+    const area = h("div", { class: "stack run-panel", dataset: { threadId } });
+    if (first) runsArea.prepend(area);
+    else runsArea.append(area);
+    const how = runsArea.querySelector(".how");
+    if (how) how.remove();
+    loadRun(threadId, area);
+  }
+
+  async function loadRun(threadId, area) {
     let run;
     try {
       run = await api.getRun(threadId);
     } catch (error) {
-      if (!context.alive) return;
+      if (!context.alive || !area.isConnected) return;
       // E.g. the server restarted mid-run: the run ID is kept, so the user can check again.
-      fill(runArea, 
+      fill(area, 
         alertBox("error", error.message),
         h(
           "div",
           { class: "row" },
           h("span", { class: "faint" }, "Run ID: ", h("code", {}, threadId)),
-          button("Refresh", { iconName: "refresh", onclick: loadRun }),
+          button("Refresh", { iconName: "refresh", onclick: () => loadRun(threadId, area) }),
+          button("Remove", { variant: "ghost", onclick: () => dismiss(threadId, area) }),
         ),
       );
       return;
     }
-    if (!context.alive) return;
-    showRun(threadId, run);
+    if (!context.alive || !area.isConnected) return; // page left, or run removed meanwhile
+    showRun(threadId, run, area);
   }
 
-  function showRun(threadId, run) {
+  function dismiss(threadId, area) {
+    untrackRun(threadId);
+    area.remove();
+    if (!runsArea.children.length) add(runsArea, howItWorks());
+  }
+
+  function showRun(threadId, run, area) {
+    const reload = () => loadRun(threadId, area);
     const state = outcome(run);
     const actions = h("div", { class: "stack" });
 
-    fill(runArea, 
+    fill(area, 
       card(
         { className: "run-card" },
         h(
           "div",
           { class: "run-head" },
           h("div", {}, h("h2", { class: "run-topic" }, run.topic), runId(threadId)),
-          h("span", { class: `pill pill-${state}` }, pillText(state)),
+          h(
+            "div",
+            { class: "run-head-side" },
+            h("span", { class: `pill pill-${state}` }, pillText(state)),
+            state === "running"
+              ? null
+              : h("button", {
+                  type: "button",
+                  class: "icon-btn",
+                  title: "Remove this run from the list",
+                  "aria-label": "Remove this run from the list",
+                  onclick: () => dismiss(threadId, area),
+                }, icon("close")),
+          ),
         ),
         stepper(state),
         progressBar(progress(run), state),
@@ -128,22 +156,22 @@ export function renderResearch(root, context) {
         onclick: async () => {
           try {
             await withBusy(approve, "Starting…", () => api.approve(threadId));
-            if (context.alive) await loadRun();
+            if (context.alive) await reload();
           } catch (error) {
             if (context.alive) add(actions, alertBox("error", error.message));
           }
         },
       });
-      add(actions, h("div", { class: "row" }, approve), outlineEditor(threadId, run));
+      add(actions, h("div", { class: "row" }, approve), outlineEditor(threadId, run, reload));
     } else if (state === "running") {
-      context.later(loadRun, POLL_MS);
+      context.later(reload, POLL_MS);
     } else if (state === "ready") {
       const [done, total] = sectionsDone(run);
       add(actions, 
         alertBox(
           "success",
           `The report is ready (${done} of ${total} sections verified). `,
-          h("a", { href: "#/report" }, "Open the report"),
+          h("a", { href: "#/report", onclick: () => store.set("threadId", threadId) }, "Open the report"),
           ".",
         ),
       );
@@ -161,7 +189,7 @@ export function renderResearch(root, context) {
 
   // ------------------------------------------------------------------ outline editing
 
-  function outlineEditor(threadId, run) {
+  function outlineEditor(threadId, run, reload) {
     const errors = h("div", { class: "stack" });
     const rows = run.outline ? editRows(run.outline) : [];
     const inputs = rows.map((row, index) => {
@@ -199,7 +227,7 @@ export function renderResearch(root, context) {
           }
           try {
             await withBusy(save, "Saving…", () => api.editOutline(threadId, sections));
-            if (context.alive) await loadRun();
+            if (context.alive) await reload();
           } catch (error) {
             if (context.alive) add(errors, alertBox("error", error.message));
           }
@@ -234,7 +262,9 @@ export function renderResearch(root, context) {
     return collapsible("Edit the outline before approving", form, { className: "card card-flat" });
   }
 
-  loadRun();
+  const runs = trackedRuns();
+  if (!runs.length) add(runsArea, howItWorks());
+  for (const run of runs) mountRun(run.id);
 }
 
 // ---------------------------------------------------------------------- pieces

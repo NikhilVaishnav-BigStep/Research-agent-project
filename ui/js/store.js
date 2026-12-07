@@ -4,7 +4,9 @@
 //   reportThreadId    the run open on the Report page (stored only once the API knows it)
 //   reportResearchId  the Research run of the moment reportThreadId was opened
 //   lastChange        { thread_id, version, change }: the last change request's result
-//   chats             per run: { sessionId, turns, ingestedVersion }
+//   runs              every run started in this tab: [{ id, topic }], newest first
+//   chats             per run: { sessionId, turns, ingestedVersion, history }
+//                     (history: earlier conversations, [{ sessionId, turns, at }], newest first)
 
 const KEY = "researchpilot";
 const listeners = new Set();
@@ -56,7 +58,26 @@ export function openRunId() {
 /** The chat state of one run, created on first use. */
 export function chatFor(threadId) {
   const chats = store.get("chats") || {};
-  if (!chats[threadId]) chats[threadId] = { sessionId: null, turns: [], ingestedVersion: null };
+  if (!chats[threadId]) chats[threadId] = { sessionId: null, turns: [], ingestedVersion: null, history: [] };
+  if (!chats[threadId].history) chats[threadId].history = []; // saved before history existed
   state.chats = chats;
   return chats[threadId];
+}
+
+/** Every run started in this tab, newest first. The run followed before this list existed is included. */
+export function trackedRuns() {
+  const runs = store.get("runs") || [];
+  const current = store.get("threadId", "");
+  if (current && !runs.some((run) => run.id === current)) runs.push({ id: current, topic: "" });
+  return runs;
+}
+
+export function trackRun(id, topic) {
+  const runs = trackedRuns().filter((run) => run.id !== id);
+  runs.unshift({ id, topic });
+  store.set("runs", runs);
+}
+
+export function untrackRun(id) {
+  store.set("runs", trackedRuns().filter((run) => run.id !== id));
 }
