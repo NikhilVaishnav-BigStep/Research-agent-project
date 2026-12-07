@@ -50,6 +50,10 @@ class Settings(BaseSettings):
         le=10,
         description="Retries per LLM call on 429/5xx/timeouts; the provider SDK backs off exponentially.",
     )
+    llm_rpm: int = Field(default=0, ge=0, description="Local requests-per-minute limit for the LLM (0 disables).")
+    llm_tpm: int = Field(default=0, ge=0, description="Local tokens-per-minute limit for the LLM (0 disables).")
+    llm_rpd: int = Field(default=0, ge=0, description="Local requests-per-day limit for the LLM (0 disables).")
+    llm_tpd: int = Field(default=0, ge=0, description="Local tokens-per-day limit for the LLM (0 disables).")
 
     llm_fallback: bool = Field(
         default=False,

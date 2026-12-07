@@ -55,11 +55,21 @@ def isolated_env(monkeypatch, tmp_path):
     # And the chat history (T035): never data/chat.sqlite.
     monkeypatch.setenv("CHAT_DB", str(tmp_path / "chat.sqlite"))
     config.get_settings.cache_clear()
+    try:
+        from core.llm import clear_llm_rate_limiters
+        clear_llm_rate_limiters()
+    except ImportError:
+        pass
     search._default_search.cache_clear()
     cache._default_cache.cache_clear()
     get_env_var.cache_clear()
     yield
     config.get_settings.cache_clear()
+    try:
+        from core.llm import clear_llm_rate_limiters
+        clear_llm_rate_limiters()
+    except ImportError:
+        pass
     search._default_search.cache_clear()
     cache._default_cache.cache_clear()
     os.environ.clear()

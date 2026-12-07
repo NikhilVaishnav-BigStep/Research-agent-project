@@ -35,9 +35,17 @@ from typing import Any
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from agents.analysis.graph import NodeFn, build_analysis_graph
+from agents.analysis.recommendations import RecommendationsError
 from agents.analysis.state import AnalysisState, checkpoint_serde, new_analysis_state
 from agents.research.approval import thread_config
-from api.runs import ResearchRuns, RunConflictError, TooManyRunsError, provider_failure
+from api.runs import (
+    ProviderAuthError,
+    ProviderRateLimitedError,
+    ResearchRuns,
+    RunConflictError,
+    TooManyRunsError,
+    provider_failure,
+)
 from api.schemas import AnalysisResponse
 from core.config import ConfigError, get_settings
 from core.models import Report
@@ -52,6 +60,49 @@ BUSY_TIMEOUT_SECONDS = 30  # wait this long for the research checkpointer's writ
 
 class AnalysisNotFoundError(LookupError):
     """The run exists but has no stored analysis yet."""
+
+
+def _failure_log_fields(
+    exc: BaseException, mapped: BaseException | None
+) -> tuple[str, str, int | None, str | None, str | None]:
+    """Return safe diagnostic fields without logging provider messages or user content."""
+    chain: list[str] = []
+    status: int | None = None
+    quota: str | None = None
+    reason: str | None = None
+    invalid_llm_output = False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current_status = getattr(current, "status_code", None) or getattr(current, "code", None)
+        if status is None and isinstance(current_status, int):
+            status = current_status
+        if quota is None:
+            candidate = getattr(current, "limit", None)
+            if isinstance(candidate, str):
+                quota = candidate
+        if reason is None:
+            candidate = getattr(current, "reason", None)
+            if isinstance(candidate, str):
+                reason = candidate
+        invalid_llm_output = invalid_llm_output or isinstance(current, RecommendationsError)
+        chain.append(type(current).__name__)
+        current = current.__cause__ or current.__context__
+
+    if isinstance(exc, ConfigError):
+        category = "configuration_error"
+    elif invalid_llm_output:
+        category = "invalid_llm_output"
+    elif isinstance(mapped, ProviderRateLimitedError):
+        category = "provider_rate_limited"
+    elif isinstance(mapped, ProviderAuthError):
+        category = "provider_auth_failed"
+    elif mapped is not None:
+        category = "provider_error"
+    else:
+        category = "application_error"
+    return category, "->".join(chain), status, quota, reason
 
 
 def analysis_thread(thread_id: str) -> str:
@@ -123,11 +174,17 @@ class ReportAnalyses:
             state = self._graph.invoke(new_analysis_state(report), config)
         except Exception as exc:
             mapped = None if isinstance(exc, ConfigError) else provider_failure(exc)
+            category, error_chain, upstream_status, quota, reason = _failure_log_fields(exc, mapped)
             logger.error(
-                "analysis.failed thread_id=%s error_type=%s",
+                "analysis.failed thread_id=%s category=%s error_chain=%s upstream_status=%s quota=%s retry_after=%s reason=%s",
                 thread_id,
-                type(exc).__name__,
-                exc_info=mapped is None and not isinstance(exc, ConfigError),
+                category,
+                error_chain,
+                upstream_status,
+                quota,
+                getattr(exc, "retry_after", None),
+                reason,
+                exc_info=category == "application_error",
             )
             if previous.values:  # keep the earlier, complete analysis
                 self._graph.update_state(previous.config, None)

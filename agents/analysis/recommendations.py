@@ -86,6 +86,10 @@ class RecommendationsDraft(BaseModel):
 class RecommendationsError(Exception):
     """The LLM did not return usable recommendations."""
 
+    def __init__(self, message: str, *, reason: str):
+        super().__init__(message)
+        self.reason = reason
+
 
 @lru_cache
 def system_prompt() -> str:
@@ -127,12 +131,12 @@ def _ask(llm: BaseChatModel, prompt: str) -> RecommendationsDraft:
             [SystemMessage(system_prompt()), HumanMessage(prompt)]
         )
         if result is None:  # tool-calling parsers return None when the model answers in prose
-            raise RecommendationsError(f"{_MALFORMED} no structured recommendations")
+            raise RecommendationsError(f"{_MALFORMED} no structured recommendations", reason="no_structured_output")
         if isinstance(result, RecommendationsDraft):
             return result
         return RecommendationsDraft.model_validate(result)
     except (ValidationError, OutputParserException) as exc:
-        raise RecommendationsError(f"{_MALFORMED} malformed recommendations: {exc}") from exc
+        raise RecommendationsError(f"{_MALFORMED} malformed recommendations: {exc}", reason="malformed_output") from exc
 
 
 def clean_draft(draft: RecommendationsDraft, report: Report) -> tuple[Recommendations, list[str]]:
@@ -175,7 +179,10 @@ def clean_draft(draft: RecommendationsDraft, report: Report) -> tuple[Recommenda
             items.append(RecommendationItem(text=text, section_ids=ids))
         kept[category] = items
     if not any(kept.values()):
-        raise RecommendationsError(f"{_MALFORMED} no recommendation that cites a report section")
+        raise RecommendationsError(
+            f"{_MALFORMED} no recommendation that cites a report section",
+            reason="no_traceable_recommendations",
+        )
     return Recommendations(**kept), problems
 
 

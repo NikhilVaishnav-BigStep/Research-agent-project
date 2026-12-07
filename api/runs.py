@@ -130,7 +130,11 @@ def provider_failure(exc: BaseException) -> ProviderError | None:
     """The API error for a provider failure (429 -> rate limited, 401/403 -> auth,
     any other provider/network error -> ProviderError), or None if `exc` isn't one."""
     if is_rate_limit_error(exc):
-        return ProviderRateLimitedError(retry_after_seconds(exc))
+        retry_after = retry_after_seconds(exc)
+        if retry_after is None:
+            local_retry_after = getattr(exc, "retry_after", None)
+            retry_after = local_retry_after if isinstance(local_retry_after, (int, float)) else None
+        return ProviderRateLimitedError(retry_after)
     if is_auth_error(exc):
         return ProviderAuthError()
     if is_provider_error(exc):

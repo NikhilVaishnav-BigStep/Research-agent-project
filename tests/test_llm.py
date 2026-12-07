@@ -386,3 +386,14 @@ def test_explicit_model_skips_the_fallback(settings):
 
     llm = get_llm("groq", model="custom", settings=settings.model_copy(update={"llm_fallback": True}))
     assert not isinstance(llm, FallbackLLM)
+
+
+def test_process_local_rpm_limit_is_enforced(settings):
+    from core.llm import LLMQuotaExceededError, clear_llm_rate_limiters
+    from core.llm import LLMRateLimiter
+
+    clear_llm_rate_limiters()
+    limiter = LLMRateLimiter(rpm=1, tpm=0, rpd=0, tpd=0)
+    limiter.acquire(10)
+    with pytest.raises(LLMQuotaExceededError, match="RPM"):
+        limiter.acquire(10)

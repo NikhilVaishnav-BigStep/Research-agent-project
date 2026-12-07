@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agents.analysis import stubs as analysis_stubs
+from agents.analysis.recommendations import RecommendationsError
 from agents.research.checkpoint import get_checkpointer
 from tests import test_feedback_api as feedback_api_tests
 from agents.analysis.state import RecommendationItem, Recommendations
@@ -241,6 +242,51 @@ def test_failed_first_analysis_leaves_nothing_half_done():
     thread_id = api.finished()
     assert api.analyse(thread_id).status_code == 502
     assert error_of(api.get(thread_id))["code"] == "NOT_ANALYSED"
+
+
+def test_untraceable_recommendations_return_safe_502_and_clear_log(caplog):
+    node = Switch()
+    node.fail = RecommendationsError(
+        "LLM returned no recommendation that cites a report section",
+        reason="no_traceable_recommendations",
+    )
+    api = Api({"recommendations": node})
+    thread_id = api.finished()
+
+    with caplog.at_level("ERROR", logger=analysis_mod.__name__):
+        response = api.analyse(thread_id)
+
+    assert response.status_code == 502
+    assert error_of(response)["code"] == "ANALYSIS_ERROR"
+    event = next(r for r in caplog.records if r.name == analysis_mod.__name__ and "analysis.failed" in r.getMessage())
+    assert "category=invalid_llm_output" in event.getMessage()
+    assert "error_chain=RecommendationsError" in event.getMessage()
+    assert "reason=no_traceable_recommendations" in event.getMessage()
+    assert not event.exc_info
+
+
+def test_rate_limit_failure_log_has_safe_diagnostics(caplog):
+    class LocalQuotaError(RuntimeError):
+        status_code = 429
+        limit = "TPM"
+        retry_after = 60.0
+
+    node = Switch()
+    node.fail = LocalQuotaError("quota detail must not be logged")
+    api = Api({"recommendations": node})
+    thread_id = api.finished()
+
+    with caplog.at_level("ERROR", logger=analysis_mod.__name__):
+        response = api.analyse(thread_id)
+
+    assert response.status_code == 503
+    event = next(r.getMessage() for r in caplog.records if r.name == analysis_mod.__name__ and "analysis.failed" in r.getMessage())
+    assert "category=provider_rate_limited" in event
+    assert "error_chain=LocalQuotaError" in event
+    assert "upstream_status=429" in event
+    assert "quota=TPM" in event and "retry_after=60.0" in event
+    assert "quota detail" not in event
+    assert response.headers["Retry-After"] == "60"
 
 
 def test_logs_carry_ids_not_report_text(caplog):
