@@ -783,3 +783,17 @@
     padding: 22px 16px 28px;
   }
 }
+
+/* Chat history and parallel runs */
+.history-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; }
+.history-item { display: flex; align-items: center; gap: 0.5rem; }
+.history-open {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.125rem; text-align: left;
+  padding: 0.625rem 0.75rem; border: 1px solid var(--border, #d9d9e0); border-radius: 0.5rem;
+  background: transparent; color: inherit; font: inherit; cursor: pointer;
+}
+.history-open:hover, .history-open:focus-visible { border-color: currentColor; }
+.history-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-meta { font-size: 0.8125rem; }
+.run-head-side { display: flex; align-items: center; gap: 0.5rem; }
+.runs-list { gap: 1.5rem; }

@@ -25,12 +25,12 @@ def finished_run(page: Page, topic: str) -> str:
     """Plan, approve and wait for the report. Returns the run ID."""
     start_run(page, topic)
     page.get_by_role("button", name="Approve outline and start research").click()
-    expect(page.get_by_text("The report is ready")).to_be_visible(timeout=RUN_SECONDS)
+    expect(page.get_by_text("The report is ready").first).to_be_visible(timeout=RUN_SECONDS)
     return run_id(page)
 
 
 def run_id(page: Page) -> str:
-    return page.locator(".run-id code").inner_text().strip()
+    return page.locator(".run-id code").first.inner_text().strip()
 
 
 def open_page(page: Page, title: str) -> None:
@@ -174,7 +174,7 @@ def test_topic_to_approved_outline_to_report_and_download(page: Page):
     expect(page.locator(".step-current")).to_contain_text("Review")
 
     page.get_by_role("button", name="Approve outline and start research").click()
-    expect(page.get_by_text("The report is ready (2 of 2 sections verified)")).to_be_visible(timeout=RUN_SECONDS)
+    expect(page.get_by_text("The report is ready (2 of 2 sections verified)").first).to_be_visible(timeout=RUN_SECONDS)
     expect(page.get_by_text("Done: 2 of 2 sections verified.")).to_be_visible()
     expect(page.locator(".pill")).to_have_text("Report ready")
     expect(page.locator(".step-done")).to_have_count(4)
@@ -216,9 +216,9 @@ def test_topic_to_approved_outline_to_report_and_download(page: Page):
 def test_topic_markup_is_shown_as_text_not_rendered(page: Page):
     topic = '**bold** <b>tag</b> <img src=x onerror="window.pwned=1"> [link](https://evil.example)'
     start_run(page, topic)
-    expect(page.locator(".run-topic")).to_have_text(topic)
+    expect(page.locator(".run-topic").first).to_have_text(topic)
     page.get_by_role("button", name="Approve outline and start research").click()
-    expect(page.get_by_text("The report is ready")).to_be_visible(timeout=RUN_SECONDS)
+    expect(page.get_by_text("The report is ready").first).to_be_visible(timeout=RUN_SECONDS)
 
     open_page(page, "Report")
     report = page.locator("article.report")
@@ -236,15 +236,15 @@ def test_running_run_shows_progress_until_done(page: Page):
     expect(page.get_by_text(re.compile(r"Researching: 0 of 2 sections verified"))).to_be_visible(timeout=RUN_SECONDS)
     expect(page.locator(".pill")).to_have_text("Researching")
     expect(page.locator(".status-chip")).to_have_count(2)  # each planned section and how far it is
-    expect(page.get_by_text("The report is ready")).to_be_visible(timeout=RUN_SECONDS)
+    expect(page.get_by_text("The report is ready").first).to_be_visible(timeout=RUN_SECONDS)
 
 
 def test_run_survives_a_reload_and_report_opens_an_earlier_run_by_id(page: Page, browser, base_url: str):
     thread_id = finished_run(page, "Earlier run")
 
     page.reload()  # the run is remembered for this tab
-    expect(page.locator(".run-topic")).to_have_text("Earlier run")
-    expect(page.get_by_text("The report is ready")).to_be_visible()
+    expect(page.locator(".run-topic").first).to_have_text("Earlier run")
+    expect(page.get_by_text("The report is ready").first).to_be_visible()
 
     # A new browser session knows nothing of the run, until its ID is pasted.
     other = browser.new_context(base_url=base_url).new_page()
@@ -274,7 +274,7 @@ def test_pages_follow_a_new_research_run_but_keep_one_opened_on_purpose(page: Pa
         expect(page.get_by_label("Run ID", exact=True)).to_have_value(first)
     # The Research page still follows its own run,
     open_page(page, "Research")
-    expect(page.locator(".run-topic")).to_have_text("Second run")
+    expect(page.locator(".run-topic").first).to_have_text("Second run")
     # and a run started there wins again.
     third = finished_run(page, "Third run")
     open_page(page, "Report")
