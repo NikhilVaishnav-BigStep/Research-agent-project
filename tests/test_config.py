@@ -12,7 +12,17 @@ def test_defaults():
     s = Settings()
     assert s.llm_provider == "groq"
     assert s.llm_temperature == 0.0
+    assert (s.llm_rpm, s.llm_tpm, s.llm_rpd, s.llm_tpd) == (0, 0, 0, 0)
     assert s.groq_api_key is None
+
+
+def test_llm_quota_settings_read_from_env(monkeypatch):
+    monkeypatch.setenv("LLM_RPM", "30")
+    monkeypatch.setenv("LLM_TPM", "6000")
+    monkeypatch.setenv("LLM_RPD", "100")
+    monkeypatch.setenv("LLM_TPD", "20000")
+    s = Settings()
+    assert (s.llm_rpm, s.llm_tpm, s.llm_rpd, s.llm_tpd) == (30, 6000, 100, 20000)
 
 
 def test_reads_env_vars(monkeypatch):

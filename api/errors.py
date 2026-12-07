@@ -20,6 +20,7 @@ Every non-2xx response has this body (`fields` only for 422):
 | 500    | `INTERNAL_ERROR`        | A bug; the traceback is in the server log |
 | 502    | `PLANNER_ERROR`         | The LLM never returned a usable outline |
 | 502    | `ANSWER_ERROR`          | The chat LLM never returned a usable answer |
+| 502    | `ANALYSIS_ERROR`        | The analysis LLM never returned recommendations traceable to report sections |
 | 502    | `PROVIDER_ERROR`        | The LLM provider failed (network, 5xx...) |
 | 503    | `PROVIDER_RATE_LIMITED` | The LLM provider still answered 429 after the SDK's backoff; see `Retry-After` |
 | 503    | `PROVIDER_AUTH_FAILED`  | The LLM provider refused the key or account (401/403); retrying won't help |
@@ -50,6 +51,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from agents.analysis.recommendations import RecommendationsError
 from agents.research.planner import PlannerError
 from api.analysis import AnalysisNotFoundError
 from api.runs import (
@@ -82,6 +84,7 @@ REINGEST_REQUIRED = (
 )
 SESSION_CONFLICT = "This chat session belongs to another report. Omit session_id to start a new session."
 ANSWER_ERROR = "The LLM did not return a usable answer. Try again."
+ANALYSIS_ERROR = "The analysis model did not return usable recommendations. Try again."
 NOT_ANALYSED = "This run hasn't been analysed yet. Run the analysis with POST /analysis/{thread_id}."
 
 # Retry-After when the provider gave none: free-tier LLM limits are per minute.
@@ -167,6 +170,11 @@ def install_error_handlers(app: FastAPI) -> None:
     async def _answer_error(request: Request, exc: AnswerError) -> JSONResponse:
         # Fixed text: the exception can quote malformed LLM output.
         return error_response(502, "ANSWER_ERROR", ANSWER_ERROR)
+
+    @app.exception_handler(RecommendationsError)
+    async def _analysis_error(request: Request, exc: RecommendationsError) -> JSONResponse:
+        # Fixed text: model output and parser errors can contain report content.
+        return error_response(502, "ANALYSIS_ERROR", ANALYSIS_ERROR)
 
     @app.exception_handler(TooManyRunsError)
     async def _too_many_runs(request: Request, exc: TooManyRunsError) -> JSONResponse:

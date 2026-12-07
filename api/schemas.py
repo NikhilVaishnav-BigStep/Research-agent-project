@@ -46,6 +46,7 @@ ErrorCode = Literal[
     "REINGEST_REQUIRED",
     "SESSION_CONFLICT",
     "ANSWER_ERROR",
+    "ANALYSIS_ERROR",
     "NOT_ANALYSED",
 ]
 
