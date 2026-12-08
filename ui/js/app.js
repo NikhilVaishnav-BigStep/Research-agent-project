@@ -14,7 +14,7 @@ const PAGES = [
   { id: "report", title: "Report", icon: "report", render: renderReport, wide: true },
   { id: "analysis", title: "Analysis", icon: "analysis", render: renderAnalysis },
   { id: "chat", title: "Chat", icon: "chat", render: renderChat },
-  { id: "evaluation", title: "Evaluation", icon: "evaluation", render: renderEvaluation },
+  { id: "evaluation", title: "Evaluation", icon: "evaluation", render: renderEvaluation, hideNav: true },
 ];
 
 const nav = document.getElementById("nav");
@@ -78,6 +78,8 @@ function showCurrentRun() {
 }
 
 for (const page of PAGES) {
+  // The Evaluation page stays routable (#/evaluation) but has no sidebar button for now.
+  if (page.hideNav) continue;
   nav.append(
     h(
       "a",
